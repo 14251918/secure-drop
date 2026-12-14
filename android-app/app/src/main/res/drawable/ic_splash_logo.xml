@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="288dp"
+    android:height="288dp"
+    android:viewportWidth="288"
+    android:viewportHeight="288">
+    <!-- Brand squircle strictly inside central 160dp safe circle ([92..196] = 104x104dp) -->
+    <path android:pathData="M115,92 L173,92 A23,23 0 0 1 196,115 L196,173 A23,23 0 0 1 173,196 L115,196 A23,23 0 0 1 92,173 L92,115 A23,23 0 0 1 115,92 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="92"
+                android:startY="92"
+                android:endX="196"
+                android:endY="196"
+                android:type="linear">
+                <item android:color="#FF29A898" android:offset="0.0" />
+                <item android:color="#FF1B7267" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M116,110 L172,110 A9,9 0 0 1 181,119 L181,153 A9,9 0 0 1 172,162 L116,162 A9,9 0 0 1 107,153 L107,119 A9,9 0 0 1 116,110 Z" />
+    <path
+        android:fillColor="#FF21897C"
+        android:pathData="M119,124 L154,124 L154,118 L171,128 L154,138 L154,132 L119,132 Z" />
+    <path
+        android:fillColor="#FF1B7267"
+        android:pathData="M169,140 L134,140 L134,134 L117,144 L134,154 L134,148 L169,148 Z" />
+    <path
+        android:fillColor="#99FFFFFF"
+        android:pathData="M130,176 m-3.6,0 a3.6,3.6 0 1,0 7.2,0 a3.6,3.6 0 1,0 -7.2,0" />
+    <path
+        android:fillColor="#FFE2BE70"
+        android:pathData="M144,176 m-3.6,0 a3.6,3.6 0 1,0 7.2,0 a3.6,3.6 0 1,0 -7.2,0" />
+    <path
+        android:fillColor="#99FFFFFF"
+        android:pathData="M158,176 m-3.6,0 a3.6,3.6 0 1,0 7.2,0 a3.6,3.6 0 1,0 -7.2,0" />
+</vector>

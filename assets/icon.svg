@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="sdGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#29A898" />
+      <stop offset="100%" stop-color="#1B7267" />
+    </linearGradient>
+  </defs>
+  <!-- Neuro-Slider squircle container (rx=28 on 128x128) -->
+  <rect x="0" y="0" width="128" height="128" rx="28" fill="url(#sdGrad)" />
+  <!-- Pure white focal shield/transfer card in upper ~65% -->
+  <rect x="20" y="22" width="88" height="64" rx="12" fill="#FFFFFF" />
+  <!-- Bidirectional secure transfer bars (min stroke >= 8px for 16px legibility) -->
+  <rect x="34" y="38" width="44" height="10" rx="5" fill="#21897C" />
+  <polygon points="74,31 94,43 74,55" fill="#21897C" />
+  <rect x="50" y="60" width="44" height="10" rx="5" fill="#1B7267" />
+  <polygon points="54,53 34,65 54,77" fill="#1B7267" />
+  <!-- Signature 3-dot brand footer -->
+  <circle cx="46" cy="104" r="4.5" fill="#FFFFFF" opacity="0.55" />
+  <circle cx="64" cy="104" r="4.5" fill="#E2BE70" opacity="1" />
+  <circle cx="82" cy="104" r="4.5" fill="#FFFFFF" opacity="0.55" />
+</svg>

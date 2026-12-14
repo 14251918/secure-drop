@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Default Journey theme splash background (zero white flash) -->
+    <color name="splash_bg">#0A111F</color>
+    <color name="brand_teal">#21897C</color>
+    <color name="brand_teal_dark">#1B7267</color>
+    <color name="brand_gold">#E2BE70</color>
+</resources>

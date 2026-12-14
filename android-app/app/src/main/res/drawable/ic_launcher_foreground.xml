@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- All foreground elements strictly inside 66x66dp safe keyline [21..87, 21..87] -->
+    <!-- Pure white focal card -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M31,26 L77,26 A7,7 0 0 1 84,33 L84,61 A7,7 0 0 1 77,68 L31,68 A7,7 0 0 1 24,61 L24,33 A7,7 0 0 1 31,26 Z" />
+    <!-- Upper transfer bar + right chevron (Journey teal) -->
+    <path
+        android:fillColor="#FF21897C"
+        android:pathData="M34,37 L63,37 A3,3 0 0 1 66,40 L66,40 A3,3 0 0 1 63,43 L34,43 A3,3 0 0 1 31,40 L31,40 A3,3 0 0 1 34,37 Z" />
+    <path
+        android:fillColor="#FF21897C"
+        android:pathData="M61,32 L76,40 L61,48 Z" />
+    <!-- Lower transfer bar + left chevron (deep teal) -->
+    <path
+        android:fillColor="#FF1B7267"
+        android:pathData="M45,51 L74,51 A3,3 0 0 1 77,54 L77,54 A3,3 0 0 1 74,57 L45,57 A3,3 0 0 1 42,54 L42,54 A3,3 0 0 1 45,51 Z" />
+    <path
+        android:fillColor="#FF1B7267"
+        android:pathData="M47,46 L32,54 L47,62 Z" />
+    <!-- Signature 3-dot footer -->
+    <path
+        android:fillColor="#99FFFFFF"
+        android:pathData="M42,76.5 m-2.8,0 a2.8,2.8 0 1,0 5.6,0 a2.8,2.8 0 1,0 -5.6,0" />
+    <path
+        android:fillColor="#FFE2BE70"
+        android:pathData="M54,76.5 m-2.8,0 a2.8,2.8 0 1,0 5.6,0 a2.8,2.8 0 1,0 -5.6,0" />
+    <path
+        android:fillColor="#99FFFFFF"
+        android:pathData="M66,76.5 m-2.8,0 a2.8,2.8 0 1,0 5.6,0 a2.8,2.8 0 1,0 -5.6,0" />
+</vector>
