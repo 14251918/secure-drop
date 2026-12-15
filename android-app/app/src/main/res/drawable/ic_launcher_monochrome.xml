@@ -4,16 +4,11 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Compound evenOdd monochrome silhouette for Android 13+ Material You -->
+    <!-- Clean bold monochrome bidirectional arrows for Android 13+ Material You -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:fillType="evenOdd"
-        android:pathData="M31,26 L77,26 A7,7 0 0 1 84,33 L84,61 A7,7 0 0 1 77,68 L31,68 A7,7 0 0 1 24,61 L24,33 A7,7 0 0 1 31,26 Z
-                          M32,37 L61,37 L61,32 L76,40 L61,48 L61,43 L32,43 Z
-                          M76,51 L47,51 L47,46 L32,54 L47,62 L47,57 L76,57 Z" />
-    <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M42,76.5 m-2.8,0 a2.8,2.8 0 1,0 5.6,0 a2.8,2.8 0 1,0 -5.6,0
-                          M54,76.5 m-2.8,0 a2.8,2.8 0 1,0 5.6,0 a2.8,2.8 0 1,0 -5.6,0
-                          M66,76.5 m-2.8,0 a2.8,2.8 0 1,0 5.6,0 a2.8,2.8 0 1,0 -5.6,0" />
+        android:pathData="M31,42 H76 M63,29 L76,42 L63,55 M77,66 H32 M45,53 L32,66 L45,79"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="8.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
 </vector>

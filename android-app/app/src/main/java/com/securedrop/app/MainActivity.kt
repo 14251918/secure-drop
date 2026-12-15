@@ -68,12 +68,14 @@ import com.securedrop.app.net.ConfirmedFile
 import com.securedrop.app.net.DraftStore
 import com.securedrop.app.net.ExplorerEntry
 import com.securedrop.app.net.ItemStatus
+import com.securedrop.app.net.PastePreview
 import com.securedrop.app.net.ReceiveEngine
 import com.securedrop.app.net.ReceivedFile
 import com.securedrop.app.net.SelectedFile
 import com.securedrop.app.net.TransferEngine
 import com.securedrop.app.net.formatBytes
 import com.securedrop.app.service.TransferService
+import com.securedrop.app.ui.components.AboutAppDialog
 import com.securedrop.app.ui.components.BannerTone
 import com.securedrop.app.ui.components.NeuroTopBar
 import com.securedrop.app.ui.components.ThemeSelectorDialog
@@ -191,17 +193,31 @@ private fun SecureDropRoot(
     val scope = rememberCoroutineScope()
 
     val activeTab by DraftStore.activeTab.collectAsState() // 0 = Передача, 1 = Проводник
-    var explorerStartDir by remember { mutableStateOf<String?>(null) }
+    val prefs = remember { ctx.getSharedPreferences("sd_prefs", Context.MODE_PRIVATE) }
+    val rootExplorerPath = remember { FileExplorerRepo.primaryRoot().absolutePath }
+    var currentExplorerDir by remember {
+        val saved = prefs.getString("last_explorer_dir", null)
+        val initial = if (!saved.isNullOrBlank() && java.io.File(saved).isDirectory) saved else rootExplorerPath
+        mutableStateOf(initial)
+    }
+    fun updateExplorerDir(path: String) {
+        currentExplorerDir = path
+        prefs.edit().putString("last_explorer_dir", path).apply()
+    }
+
     var pendingApkToInstall by remember { mutableStateOf<Triple<String?, String?, String>?>(null) }
     val connectedHost by SessionStore.activeHost.collectAsState()
     val queuedFiles by DraftStore.queuedFiles.collectAsState()
     val textDraft by DraftStore.textDraft.collectAsState()
     val shareNotice by DraftStore.shareNotice.collectAsState()
+    val pastePreview by DraftStore.pastePreview.collectAsState()
     var bannerText by remember { mutableStateOf<String?>(null) }
     var bannerTone by remember { mutableStateOf(BannerTone.INFO) }
     var showThemeDialog by remember { mutableStateOf(false) }
+    var showAboutDialog by remember { mutableStateOf(false) }
     var showConfirmRescanDialog by remember { mutableStateOf(false) }
     var hasAllFiles by remember { mutableStateOf(FileExplorerRepo.hasAllFilesAccess()) }
+    val explorerShortcuts = remember(hasAllFiles) { FileExplorerRepo.shortcuts() }
 
     val uploadState by TransferEngine.state.collectAsState()
     val downloadState by ReceiveEngine.state.collectAsState()
@@ -300,8 +316,8 @@ private fun SecureDropRoot(
         showBanner("Подключаюсь к ПК...", BannerTone.INFO)
         scope.launch {
             try {
-                val paired = withContext(Dispatchers.IO) { SessionStore.pair(raw) }
-                showBanner("Подключено к ${paired.link.hostPort}", BannerTone.SUCCESS)
+                withContext(Dispatchers.IO) { SessionStore.pair(raw) }
+                showBanner("Подключено к ПК", BannerTone.SUCCESS)
             } catch (e: Exception) {
                 showBanner(e.message ?: "Не удалось подключиться к ПК", BannerTone.ERROR)
             }
@@ -396,6 +412,7 @@ private fun SecureDropRoot(
             return
         }
         DraftStore.setTextDraft("")
+        DraftStore.setPastePreview(null)
         bannerText = null
         try {
             TransferService.launch(ctx, isReceive = false)
@@ -450,6 +467,82 @@ private fun SecureDropRoot(
         }
     }
 
+    fun copyReceivedFile(rf: ReceivedFile) {
+        scope.launch {
+            val ok = FileExplorerRepo.copyReceivedFileToClipboard(ctx, rf.filePath, rf.uriString, rf.name, rf.isImage)
+            if (ok) {
+                val note = if (rf.isImage) " (без метаданных)" else ""
+                showBanner("Скопировано в буфер: ${rf.name.substringAfterLast('/')}$note", BannerTone.SUCCESS)
+            } else {
+                showBanner("Не удалось скопировать файл в буфер", BannerTone.ERROR)
+            }
+        }
+    }
+
+    fun applyClipboardImport(res: com.securedrop.app.explorer.ClipboardImportResult, showEmpty: Boolean) {
+        when {
+            res.files.isNotEmpty() -> {
+                val added = DraftStore.addFiles(res.files)
+                val count = if (added > 0) added else res.files.size
+                val totalSz = res.files.sumOf { it.size }
+                val thumbPath = res.files.firstOrNull { sf ->
+                    val ext = sf.name.substringAfterLast('.', "").lowercase()
+                    sf.filePath != null && ext in com.securedrop.app.net.ExplorerEntry.IMAGE_EXTS
+                }?.filePath
+                val pathLabel = when {
+                    res.sourcePaths.size == 1 -> res.sourcePaths[0]
+                    res.sourcePaths.size > 1 -> "${res.sourcePaths[0]} (+${res.sourcePaths.size - 1})"
+                    else -> res.files.firstOrNull()?.name
+                }
+                DraftStore.setPastePreview(
+                    PastePreview(
+                        fileCount = count,
+                        totalBytes = totalSz,
+                        pathLabel = pathLabel,
+                        thumbPath = thumbPath,
+                        strippedImages = res.strippedImages
+                    )
+                )
+            }
+            !res.text.isNullOrBlank() -> {
+                DraftStore.appendSharedText(res.text)
+                showBanner("Текст добавлен", BannerTone.INFO)
+            }
+            showEmpty -> {
+                showBanner("Буфер обмена пуст", BannerTone.INFO)
+            }
+        }
+    }
+
+    fun pasteClipData(clip: ClipData) {
+        scope.launch {
+            applyClipboardImport(FileExplorerRepo.importClipData(ctx, clip), showEmpty = false)
+        }
+    }
+
+    fun pasteFromClipboard() {
+        scope.launch {
+            applyClipboardImport(FileExplorerRepo.readClipboardForSend(ctx), showEmpty = true)
+        }
+    }
+
+    fun onTextDraftEdited(next: String) {
+        val trimmed = next.trim()
+        if (trimmed.startsWith("/") || trimmed.startsWith("file://", ignoreCase = true) || trimmed.startsWith("\"/")) {
+            scope.launch {
+                val res = FileExplorerRepo.importLocalPathsText(ctx, trimmed)
+                if (res.files.isNotEmpty()) {
+                    DraftStore.setTextDraft("")
+                    applyClipboardImport(res, showEmpty = false)
+                } else {
+                    DraftStore.setTextDraft(next)
+                }
+            }
+        } else {
+            DraftStore.setTextDraft(next)
+        }
+    }
+
     fun openOrInstall(filePath: String?, uriString: String?, fileName: String) {
         when (FileExplorerRepo.openOrInstallFile(ctx, filePath, uriString, fileName)) {
             OpenFileResult.OPENED -> {
@@ -499,6 +592,22 @@ private fun SecureDropRoot(
         )
     }
 
+    if (showAboutDialog) {
+        val ver = remember {
+            try {
+                @Suppress("DEPRECATION")
+                ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "2.4.0"
+            } catch (_: Exception) {
+                "2.4.0"
+            }
+        }
+        AboutAppDialog(
+            versionName = ver,
+            connectedHost = connectedHost,
+            onDismiss = { showAboutDialog = false }
+        )
+    }
+
     if (showConfirmRescanDialog) {
         AlertDialog(
             onDismissRequest = { showConfirmRescanDialog = false },
@@ -538,12 +647,15 @@ private fun SecureDropRoot(
 
     NeuroPageBackdrop(decorative = activeTab == 0) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Fixed Top App Bar — QR button is permanently visible on EVERY screen!
-            NeuroTopBar(
-                connectedHost = connectedHost,
-                onScanQr = ::launchQrScan,
-                onOpenTheme = { showThemeDialog = true }
-            )
+            // Top App Bar (QR / About / Theme) lives on the Main screen only so Explorer stays clean & spacious
+            if (activeTab == 0) {
+                NeuroTopBar(
+                    connectedHost = connectedHost,
+                    onScanQr = ::launchQrScan,
+                    onOpenAbout = { showAboutDialog = true },
+                    onOpenTheme = { showThemeDialog = true }
+                )
+            }
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 if (activeTab == 0) {
@@ -552,7 +664,7 @@ private fun SecureDropRoot(
                         connectedHost = connectedHost,
                         queuedFiles = queuedFiles,
                         textDraft = textDraft,
-                        onTextDraftChange = { DraftStore.setTextDraft(it) },
+                        onTextDraftChange = ::onTextDraftEdited,
                         uploadState = uploadState,
                         downloadState = downloadState,
                         bannerText = bannerText,
@@ -560,8 +672,17 @@ private fun SecureDropRoot(
                         onDismissBanner = { bannerText = null },
                         onScanQr = ::launchQrScan,
                         onOpenExplorer = { DraftStore.setActiveTab(1) },
+                        shortcuts = explorerShortcuts,
+                        onOpenExplorerDir = { dir ->
+                            updateExplorerDir(dir)
+                            DraftStore.setActiveTab(1)
+                        },
                         onPickSystemFiles = { safFilesLauncher.launch(arrayOf("*/*")) },
                         onPickSystemFolder = { safFolderLauncher.launch(null) },
+                        onPasteFromClipboard = ::pasteFromClipboard,
+                        onPasteClipData = ::pasteClipData,
+                        pastePreview = pastePreview,
+                        onDismissPastePreview = { DraftStore.setPastePreview(null) },
                         onRemoveQueued = { id -> DraftStore.removeById(id) },
                         onClearQueue = { DraftStore.clearQueue() },
                         onStartUpload = ::startUpload,
@@ -572,17 +693,19 @@ private fun SecureDropRoot(
                         onDismissConfirmedList = { TransferEngine.clearConfirmed() },
                         onOpenReceivedFile = { rf: ReceivedFile -> openOrInstall(rf.filePath, rf.uriString, rf.name) },
                         onCopyReceivedText = ::copyReceivedText,
+                        onCopyReceivedFile = ::copyReceivedFile,
                         onDismissReceivedList = { ReceiveEngine.clearReceivedList() },
                         onOpenReceivedFolder = {
                             val dir = FileExplorerRepo.receivedFolder().apply { mkdirs() }
-                            explorerStartDir = dir.absolutePath
+                            updateExplorerDir(dir.absolutePath)
                             DraftStore.setActiveTab(1)
                         }
                     )
                 } else {
                     ExplorerScreen(
                         hasAllFilesAccess = hasAllFiles,
-                        initialDirPath = explorerStartDir,
+                        currentDir = currentExplorerDir,
+                        onDirChanged = ::updateExplorerDir,
                         queuedFiles = queuedFiles,
                         connectedHost = connectedHost,
                         onRequestAllFilesAccess = ::openAllFilesSettings,
@@ -594,6 +717,11 @@ private fun SecureDropRoot(
                             DraftStore.addFiles(files)
                             showBanner(note, BannerTone.INFO)
                         },
+                        onRemoveQueuedPaths = { paths ->
+                            val ids = queuedFiles.filter { it.filePath != null && it.filePath in paths }.map { it.id }.toSet()
+                            if (ids.isNotEmpty()) DraftStore.removeByIds(ids)
+                        },
+                        onClearQueue = { DraftStore.clearQueue() },
                         onGoToTransfer = { DraftStore.setActiveTab(0) },
                         onBackToPreviousTab = { DraftStore.setActiveTab(0) }
                     )
@@ -632,10 +760,7 @@ private fun SecureDropRoot(
                     )
                     NavigationBarItem(
                         selected = activeTab == 1,
-                        onClick = {
-                            explorerStartDir = null
-                            DraftStore.setActiveTab(1)
-                        },
+                        onClick = { DraftStore.setActiveTab(1) },
                         icon = { Icon(Icons.Rounded.FolderOpen, contentDescription = null) },
                         label = { Text("Проводник", fontSize = 12.sp) },
                         colors = NavigationBarItemDefaults.colors(

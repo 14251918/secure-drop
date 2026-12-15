@@ -460,30 +460,60 @@ object ReceiveEngine {
         return if (parts.isEmpty()) "file" else parts.joinToString("/")
     }
 
+    internal fun matchesSameOrSuffixedName(candidateName: String, targetName: String): Boolean {
+        if (candidateName == targetName) return true
+        val dot = targetName.lastIndexOf('.')
+        val base = if (dot > 0) targetName.substring(0, dot) else targetName
+        val ext = if (dot > 0) targetName.substring(dot) else ""
+        if (!candidateName.startsWith(base) || !candidateName.endsWith(ext)) return false
+        val middle = candidateName.substring(base.length, candidateName.length - ext.length)
+        if (middle.isEmpty()) return true
+        val trimmed = if (middle.startsWith(" ")) middle.substring(1) else middle
+        return trimmed.length >= 3 && trimmed.startsWith("(") && trimmed.endsWith(")") &&
+            trimmed.substring(1, trimmed.length - 1).all { it.isDigit() }
+    }
+
+    internal fun findExistingInDir(baseDir: File, relPath: String, size: Long): File? {
+        val direct = File(baseDir, relPath)
+        if (direct.isFile && direct.length() == size) return direct
+        val parent = direct.parentFile ?: return null
+        val targetName = direct.name
+        val siblings = parent.listFiles() ?: return null
+        return siblings.firstOrNull { f ->
+            f.isFile && f.length() == size && matchesSameOrSuffixedName(f.name, targetName)
+        }
+    }
+
     private fun findExisting(ctx: Context, relPath: String, size: Long): Pair<String?, String?>? {
         val baseDir = File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
             "SecureDrop"
         )
-        val direct = File(baseDir, relPath)
-        if (direct.isFile && direct.length() == size) return Pair(direct.absolutePath, null)
+        findExistingInDir(baseDir, relPath, size)?.let { return Pair(it.absolutePath, null) }
 
         if (Build.VERSION.SDK_INT >= 29) {
             val fileName = relPath.substringAfterLast('/')
+            val dot = fileName.lastIndexOf('.')
+            val base = if (dot > 0) fileName.substring(0, dot) else fileName
+            val ext = if (dot > 0) fileName.substring(dot) else ""
             return try {
                 ctx.contentResolver.query(
                     MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                    arrayOf(MediaStore.MediaColumns._ID),
-                    "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.SIZE}=? AND " +
+                    arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME),
+                    "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ? AND ${MediaStore.MediaColumns.SIZE}=? AND " +
                         "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
-                    arrayOf(fileName, size.toString(), Environment.DIRECTORY_DOWNLOADS + "/SecureDrop%"),
+                    arrayOf("$base%$ext", size.toString(), Environment.DIRECTORY_DOWNLOADS + "/SecureDrop%"),
                     null
                 )?.use { c ->
-                    if (c.moveToFirst()) {
-                        val id = c.getLong(0)
-                        val uri = android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
-                        Pair(null, uri.toString())
-                    } else null
+                    while (c.moveToNext()) {
+                        val disp = c.getString(1) ?: continue
+                        if (matchesSameOrSuffixedName(disp, fileName)) {
+                            val id = c.getLong(0)
+                            val uri = android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                            return@use Pair(null, uri.toString())
+                        }
+                    }
+                    null
                 }
             } catch (_: Exception) {
                 null

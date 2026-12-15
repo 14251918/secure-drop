@@ -223,4 +223,52 @@ class HybridCryptoTest {
         val kotlinAuthKey = HybridCrypto.deriveAuthKey(psk, "ab".repeat(32)).toHex()
         assertEquals(json.getString("hkdf_ref"), kotlinAuthKey)
     }
+
+    @Test
+    fun imageMetadataStrippingRemovesExifXmpAndTextChunks() {
+        fun pngChunk(tag: String, data: ByteArray): ByteArray {
+            val out = java.io.ByteArrayOutputStream()
+            val len = data.size
+            out.write((len ushr 24) and 0xFF)
+            out.write((len ushr 16) and 0xFF)
+            out.write((len ushr 8) and 0xFF)
+            out.write(len and 0xFF)
+            out.write(tag.toByteArray(Charsets.US_ASCII))
+            out.write(data)
+            out.write(ByteArray(4))
+            return out.toByteArray()
+        }
+
+        val png = java.io.ByteArrayOutputStream().apply {
+            write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+            write(pngChunk("IHDR", ByteArray(13)))
+            write(pngChunk("tEXt", "Author\u0000SecretName".toByteArray()))
+            write(pngChunk("eXIf", "GPS=55.75".toByteArray()))
+            write(pngChunk("IDAT", byteArrayOf(1, 2, 3, 4)))
+            write(pngChunk("IEND", ByteArray(0)))
+        }.toByteArray()
+        val cleanPng = com.securedrop.app.explorer.FileExplorerRepo.stripPngMetadata(png)
+        val cleanPngStr = String(cleanPng, Charsets.ISO_8859_1)
+        assertFalse(cleanPngStr.contains("SecretName"))
+        assertFalse(cleanPngStr.contains("GPS=55.75"))
+        assertTrue(cleanPngStr.contains("IHDR") && cleanPngStr.contains("IDAT") && cleanPngStr.contains("IEND"))
+
+        val jpg = java.io.ByteArrayOutputStream().apply {
+            write(byteArrayOf(0xFF.toByte(), 0xD8.toByte()))
+            write(byteArrayOf(0xFF.toByte(), 0xE0.toByte(), 0x00, 0x06))
+            write("JFIF".toByteArray())
+            write(byteArrayOf(0xFF.toByte(), 0xE1.toByte(), 0x00, 0x0C))
+            write("ExifSecret".toByteArray())
+            write(byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0x00, 0x09))
+            write("Comment".toByteArray())
+            write(byteArrayOf(0xFF.toByte(), 0xDA.toByte(), 0x00, 0x04, 0x11, 0x22))
+            write("SCAN".toByteArray())
+            write(byteArrayOf(0xFF.toByte(), 0xD9.toByte()))
+        }.toByteArray()
+        val cleanJpg = com.securedrop.app.explorer.FileExplorerRepo.stripJpegMetadata(jpg)
+        val cleanJpgStr = String(cleanJpg, Charsets.ISO_8859_1)
+        assertFalse(cleanJpgStr.contains("ExifSecret"))
+        assertFalse(cleanJpgStr.contains("Comment"))
+        assertTrue(cleanJpgStr.contains("JFIF") && cleanJpgStr.contains("SCAN"))
+    }
 }

@@ -12,6 +12,18 @@
   Fast, offline, post-quantum encrypted file &amp; text transfer between <strong>Android</strong> and <strong>PC</strong> over local Wi-Fi - no cloud, no accounts, no installation required on Windows.
 </p>
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/pc-desktop.png" width="760" alt="Secure Drop Windows desktop window" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/android-transfer.png" width="250" alt="Secure Drop Android transfer screen" />
+  &nbsp;&nbsp;&nbsp;
+  <img src="docs/screenshots/android-explorer.png" width="250" alt="Secure Drop Android built-in file explorer" />
+</p>
+
 ---
 
 ## Highlights
@@ -29,18 +41,18 @@
 - **1-click Windows Mobile Hotspot (optional)**
   - Start a WPA2 Wi-Fi hotspot directly from the PC app without disconnecting the laptop from the internet, then connect the phone via the built-in **Wi-Fi QR** tab.
 - **Native Android app (Kotlin + Jetpack Compose)**
-  - Built-in **File Explorer** with breadcrumbs, search, sorting, list/grid views, photo/video thumbnails, real APK icons, pull-to-refresh, and recursive folder selection.
+  - Built-in **File Explorer** (also usable standalone without QR, remembers last folder) with Linux-style breadcrumbs, search, sorting, list/grid views, photo/video thumbnails, real APK icons, pull-to-refresh, recursive folder selection, and full file operations (**copy, cut, paste, single & batch rename, delete, new folder**).
   - **Android Share Sheet** support (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`) to send files or text from any app.
   - **1-tap APK install / file open** for newly received files and **fast local deletion** strictly for PC-verified files.
-  - **Two-way text & link exchange** with 1-click clipboard copy on both PC and Android.
-  - 3 themes (**Journey**, **Light**, **Classic**), including matching Windows 10/11 titlebar tinting.
+  - **Two-way clipboard exchange (photos, files, paths & text):** 1-click **Paste** button plus an inline text/paste bar on both PC (`Ctrl+V` too) and Android (including keyboard clipboard media), and 1-click copy back to clipboard for received items - with automatic lossless metadata stripping (EXIF, GPS, XMP, C2PA, comments) on images.
+  - Minimalist UI keeping protocol & encryption specs tucked inside **About (`i`)**, with 3 themes (**Journey**, **Light**, **Classic**) and matching Windows 10/11 titlebar tinting.
 
 ---
 
 ## Quick Start
 
-1. Download **`SecureDrop-v2.3.0.exe`** (Windows) and **`SecureDrop-v2.3.0.apk`** (Android 8.0+) from [**Releases**](../../releases).
-2. Run `SecureDrop-v2.3.0.exe` on your PC - it creates `принято/` (received) and `отдать/` (outbox) next to the executable.
+1. Download **`SecureDrop-v2.4.0.exe`** (Windows) and **`SecureDrop-v2.4.0.apk`** (Android 8.0+) from [**Releases**](../../releases).
+2. Run `SecureDrop-v2.4.0.exe` on your PC - it creates `принято/` (received) and `отдать/` (outbox) next to the executable.
 3. Connect both devices to the same Wi-Fi (or click **«Раздать Wi-Fi»** on Windows and scan **QR Wi-Fi**).
 4. Scan **QR Secure Drop** in the Android app and transfer files or text in either direction.
 
@@ -101,6 +113,7 @@ keyPassword=...
 .
 ├── transit.py               # PC desktop GUI + TLS 1.3 server
 ├── mlkem768.py              # Pure-Python FIPS 203 ML-KEM-768
+├── sd_clipboard.py          # Windows clipboard files/images/paths + lossless image metadata stripper
 ├── sd_crypto.py             # Hybrid PQ-AKE, ReplayWindow, SessionManager, chunk-tree hash
 ├── sd_hotspot.py            # Windows WinRT Mobile Hotspot controller
 ├── sd_theme.py              # Desktop themes (Journey / Light / Classic)

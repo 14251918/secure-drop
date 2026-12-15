@@ -42,6 +42,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+import sd_clipboard
 import sd_crypto
 import sd_hotspot
 import sd_theme
@@ -85,7 +86,7 @@ _last_drop = 0.0
 EVENTS: deque[tuple[str, str, str]] = deque(maxlen=120)  # (time_str, level, text)
 EVENTS_LOCK = threading.Lock()
 SESSION_RX_BYTES = 0  # монотонный счётчик реально принятых байт для скользящей скорости
-LAST_RX_TEXT: dict[str, object] = {"name": "", "text": "", "seq": 0}  # последний принятый .txt <= 128 КБ
+LAST_RX_ITEM: dict[str, object] = {"kind": "", "name": "", "path": "", "text": "", "seq": 0}
 
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 
@@ -354,17 +355,28 @@ def finalize(fid: str, st: dict, digest: str) -> tuple[str, bool]:
         DONE.add(fid)
         STATE.pop(fid, None)
     rel_out = os.path.relpath(final, OUT)
-    if os.path.basename(final).lower().endswith(".txt") and 0 < st["size"] <= 128 * 1024:
+    base_name = os.path.basename(final)
+    abs_final = os.path.abspath(final)
+    if base_name.lower().endswith(".txt") and 0 < st["size"] <= 128 * 1024:
         try:
             with open(final, "r", encoding="utf-8", errors="replace") as tf:
                 txt_val = tf.read()
             if txt_val.strip():
                 with LOCK:
-                    LAST_RX_TEXT["name"] = os.path.basename(final)
-                    LAST_RX_TEXT["text"] = txt_val
-                    LAST_RX_TEXT["seq"] = int(LAST_RX_TEXT["seq"]) + 1  # type: ignore[arg-type]
+                    LAST_RX_ITEM["kind"] = "text"
+                    LAST_RX_ITEM["name"] = base_name
+                    LAST_RX_ITEM["path"] = abs_final
+                    LAST_RX_ITEM["text"] = txt_val
+                    LAST_RX_ITEM["seq"] = int(LAST_RX_ITEM["seq"]) + 1  # type: ignore[arg-type]
         except OSError:
             pass
+    elif os.path.isfile(abs_final):
+        with LOCK:
+            LAST_RX_ITEM["kind"] = "image" if sd_clipboard.is_image_filename(base_name) else "file"
+            LAST_RX_ITEM["name"] = base_name
+            LAST_RX_ITEM["path"] = abs_final
+            LAST_RX_ITEM["text"] = ""
+            LAST_RX_ITEM["seq"] = int(LAST_RX_ITEM["seq"]) + 1  # type: ignore[arg-type]
     if dup_of:
         log_event("dup", f"Дубликат: {rel_out} ({fmt_size(st['size'])})")
         return rel_out, True
@@ -945,7 +957,7 @@ class ServerController:
             if not target_ips:
                 self.fp = ""
                 self.session_manager.rotate(self.psk, "")
-                self.last_error = "Нет подключения к Wi-Fi. Подключитесь к сети и нажмите «Сеть»."
+                self.last_error = "Нет подключения к Wi-Fi. Подключитесь к сети и нажмите «Новый QR»."
                 self.version += 1
                 log_event("warn", self.last_error)
                 return True, self.last_error
@@ -976,7 +988,7 @@ class ServerController:
             self.active_ips = bound_ips
             self.links = [(ip, self.make_link(ip)) for ip in bound_ips]
             self.version += 1
-            msg = f"{reason + ': ' if reason else ''}адреса {', '.join(bound_ips)} (порт {self.port})"
+            msg = reason if reason else "Сервер готов к подключению"
             log_event("net", msg)
             return True, msg
 
@@ -1065,6 +1077,8 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
         "dismissed_rx_seq": 0,
         "log_scroll": 0,
         "log_cache_key": None,
+        "clip_preview": None,
+        "clip_photo_ref": None,
         "hs_status": sd_hotspot.HotspotStatus(supported=(sys.platform == "win32"), active=False),
         "hs_busy": False,
         "hs_started_by_app": False,
@@ -1098,36 +1112,307 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
             log_event("ok", f"В «отдать» добавлено файлов: {added}")
             set_banner(f"В папку «отдать» добавлено файлов: {added}", "ok")
 
-    def copy_last_rx_text() -> None:
+    def copy_last_rx_item() -> None:
         with LOCK:
-            txt = str(LAST_RX_TEXT.get("text") or "")
-            name = str(LAST_RX_TEXT.get("name") or "")
-        if not txt:
+            kind = str(LAST_RX_ITEM.get("kind") or "")
+            name = str(LAST_RX_ITEM.get("name") or "")
+            path = str(LAST_RX_ITEM.get("path") or "")
+            txt = str(LAST_RX_ITEM.get("text") or "")
+        if not kind:
             return
         try:
-            root.clipboard_clear()
-            root.clipboard_append(txt)
-            root.update()
-            set_banner(f"Текст из {name} скопирован в буфер обмена", "ok", 5.0)
+            if kind == "text" and txt:
+                root.clipboard_clear()
+                root.clipboard_append(txt)
+                root.update()
+                set_banner(f"Текст из {name} скопирован в буфер обмена", "ok", 5.0)
+                return
+            if not path or not os.path.isfile(path):
+                set_banner("Файл уже перемещен или удален", "err", 5.0)
+                return
+            target_path = path
+            stripped = False
+            if kind == "image":
+                clip_dir = os.path.join(tempfile.gettempdir(), "securedrop_clip")
+                os.makedirs(clip_dir, exist_ok=True)
+                clean_dst = os.path.join(clip_dir, name)
+                stripped = sd_clipboard.copy_clean_to_dest(path, clean_dst)
+                target_path = clean_dst
+            if sd_clipboard.copy_files_to_clipboard([target_path]):
+                suffix = " (метаданные удалены)" if stripped else ""
+                set_banner(f"Скопировано в буфер: {name}{suffix} - можно вставить через Ctrl+V", "ok", 6.0)
+            else:
+                root.clipboard_clear()
+                root.clipboard_append(target_path)
+                root.update()
+                set_banner(f"Путь скопирован в буфер: {name}", "ok", 5.0)
         except Exception as e:
             set_banner(f"Не удалось скопировать в буфер: {e}", "err", 6.0)
 
-    def dismiss_last_rx_text() -> None:
+    def dismiss_last_rx_item() -> None:
         with LOCK:
-            state["dismissed_rx_seq"] = int(LAST_RX_TEXT.get("seq") or 0)  # type: ignore[arg-type]
+            state["dismissed_rx_seq"] = int(LAST_RX_ITEM.get("seq") or 0)  # type: ignore[arg-type]
 
-    def open_send_text_dialog() -> None:
+    def _copy_path_clean_to_outbox(src: str) -> tuple[list[str], int]:
+        """Copies file or folder into OUTBOX with image metadata stripped. Returns (created_paths, stripped_count)."""
+        created: list[str] = []
+        stripped = 0
+        if os.path.isfile(src):
+            dst = unique_path(OUTBOX, os.path.basename(src))
+            if sd_clipboard.copy_clean_to_dest(src, dst):
+                stripped += 1
+            return [dst], stripped
+        if os.path.isdir(src):
+            base_dir = os.path.basename(os.path.normpath(src)) or "folder"
+            for r, _, fns in os.walk(src):
+                rel_dir = os.path.relpath(r, src)
+                for fn in fns:
+                    if len(created) >= 2000:
+                        return created, stripped
+                    full = os.path.join(r, fn)
+                    if not os.path.isfile(full):
+                        continue
+                    sub = base_dir if rel_dir == "." else os.path.join(base_dir, rel_dir)
+                    dst_dir = os.path.join(OUTBOX, sub)
+                    os.makedirs(dst_dir, exist_ok=True)
+                    dst = unique_path(dst_dir, fn)
+                    if sd_clipboard.copy_clean_to_dest(full, dst):
+                        stripped += 1
+                    created.append(dst)
+        return created, stripped
+
+    def render_clip_preview() -> None:
+        bar: tk.Frame | None = widgets.get("clip_prev_bar")  # type: ignore[assignment]
+        if bar is None:
+            return
+        info = state.get("clip_preview")
+        if not info:
+            if bar.winfo_ismapped():
+                bar.pack_forget()
+            state["clip_photo_ref"] = None
+            return
+        thumb_lbl: tk.Label = widgets["clip_prev_thumb"]  # type: ignore[assignment]
+        title_lbl: tk.Label = widgets["clip_prev_title"]  # type: ignore[assignment]
+        sub_lbl: tk.Label = widgets["clip_prev_sub"]      # type: ignore[assignment]
+        pal = sd_theme.THEMES[state["theme_id"]]
+
+        photo = None
+        tpath = info.get("thumb_path")
+        if tpath and os.path.isfile(tpath) and tpath.lower().endswith((".png", ".gif")):
+            try:
+                raw_img = tk.PhotoImage(file=tpath)
+                max_side = int(46 * scale)
+                iw, ih = max(1, raw_img.width()), max(1, raw_img.height())
+                factor = max(1, int(max(iw, ih) / max_side + 0.999))
+                photo = raw_img.subsample(factor, factor) if factor > 1 else raw_img
+            except Exception:
+                photo = None
+        state["clip_photo_ref"] = photo
+        if photo is not None:
+            thumb_lbl.configure(image=photo, text="", width=0, height=0)
+        else:
+            ico = {"image": "🖼", "files": "📁", "text": "💬"}.get(info.get("kind", ""), "📎")
+            thumb_lbl.configure(image="", text=ico, fg=pal.accent_soft, font=(sans, 16))
+        title_lbl.configure(text=info.get("title", ""))
+        sub_lbl.configure(text=info.get("subtitle", ""))
+        if not bar.winfo_ismapped():
+            bar.pack(fill="x", pady=(int(8 * scale), 0))
+
+    def dismiss_clip_preview() -> None:
+        state["clip_preview"] = None
+        render_clip_preview()
+
+    def undo_clip_preview() -> None:
+        info = state.get("clip_preview")
+        if info:
+            for p in info.get("created_files", []):
+                try:
+                    if os.path.isfile(p):
+                        os.remove(p)
+                except OSError:
+                    pass
+            set_banner("Вставленные файлы убраны из «отдать»", "info", 4.0)
+        state["clip_preview"] = None
+        render_clip_preview()
+
+    def paste_from_clipboard(_ev=None) -> str | None:
+        # Inside text input (e.g. Send Text dialog): let plain text paste normally,
+        # but intercept copied files / images so Ctrl+V works for anything everywhere!
+        in_text_input = False
+        if _ev is not None:
+            focused = root.focus_get()
+            if focused is not None and focused.winfo_class() in ("Text", "Entry", "TEntry"):
+                in_text_input = True
+        try:
+            payload = sd_clipboard.read_clipboard()
+            if payload.kind == "empty" and sys.platform != "win32":
+                try:
+                    clip = root.clipboard_get()
+                except Exception:
+                    clip = ""
+                if clip and clip.strip():
+                    pths = sd_clipboard.parse_existing_paths_from_text(clip)
+                    if pths:
+                        payload = sd_clipboard.ClipboardPayload("files", pths)
+                    else:
+                        payload = sd_clipboard.ClipboardPayload("text", [], text=clip)
+
+            if in_text_input and payload.kind in ("text", "empty"):
+                return None
+
+            if payload.kind == "files":
+                all_created: list[str] = []
+                total_stripped = 0
+                for p in payload.paths:
+                    try:
+                        c_paths, s = _copy_path_clean_to_outbox(p)
+                        all_created.extend(c_paths)
+                        total_stripped += s
+                    except OSError as e:
+                        log_event("err", f"Не удалось скопировать {os.path.basename(p)}: {e}")
+                if all_created:
+                    tot_sz = sum(os.path.getsize(x) for x in all_created if os.path.isfile(x))
+                    meta_note = " · без метаданных" if total_stripped else ""
+                    path_preview = payload.paths[0] if len(payload.paths) == 1 else f"{payload.paths[0]} (+{len(payload.paths) - 1})"
+                    if len(path_preview) > 74:
+                        path_preview = "..." + path_preview[-71:]
+                    thumb = next((x for x in all_created if x.lower().endswith((".png", ".gif"))), None)
+                    state["clip_preview"] = {
+                        "kind": "image" if (len(all_created) == 1 and sd_clipboard.is_image_filename(all_created[0])) else "files",
+                        "title": f"Вставлено: {len(all_created)} ф. · {fmt_size(tot_sz)}{meta_note}",
+                        "subtitle": path_preview,
+                        "thumb_path": thumb,
+                        "created_files": all_created,
+                    }
+                    render_clip_preview()
+                    log_event("ok", f"В «отдать» из буфера: {len(all_created)} ф.{meta_note}")
+                else:
+                    set_banner("Не удалось добавить файлы из буфера", "err", 5.0)
+            elif payload.kind == "image" and payload.image_bytes:
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                dst = unique_path(OUTBOX, f"clipboard-{stamp}{payload.image_ext}")
+                with open(dst, "wb") as f:
+                    f.write(payload.image_bytes)
+                fname = os.path.basename(dst)
+                state["clip_preview"] = {
+                    "kind": "image",
+                    "title": f"Фото из буфера · {fmt_size(len(payload.image_bytes))} · без метаданных",
+                    "subtitle": fname,
+                    "thumb_path": dst,
+                    "created_files": [dst],
+                }
+                render_clip_preview()
+                log_event("ok", f"Фото из буфера: {fname} ({fmt_size(len(payload.image_bytes))}, без метаданных)")
+            elif payload.kind == "text" and payload.text.strip():
+                content = payload.text.strip()
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                dst = unique_path(OUTBOX, f"text-{stamp}.txt")
+                with open(dst, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(content)
+                fname = os.path.basename(dst)
+                one_line = " ".join(content.split())
+                if len(one_line) > 72:
+                    one_line = one_line[:72] + "..."
+                state["clip_preview"] = {
+                    "kind": "text",
+                    "title": f"Текст из буфера · {len(content)} симв. ({fname})",
+                    "subtitle": one_line,
+                    "thumb_path": None,
+                    "created_files": [dst],
+                }
+                render_clip_preview()
+                log_event("ok", f"Текст из буфера: {fname} ({len(content)} симв.)")
+            else:
+                set_banner("Буфер обмена пуст", "info", 4.0)
+        except Exception as e:
+            log_event("err", f"Ошибка чтения буфера: {e}")
+            set_banner(f"Ошибка буфера обмена: {e}", "err", 6.0)
+        return "break" if _ev is not None else None
+
+    def _on_ctrl_key(ev) -> str | None:
+        # Handle Ctrl+V on both English and Russian keyboard layouts (VK_V = 86)
+        if getattr(ev, "keycode", 0) == 86 or getattr(ev, "keysym", "").lower() in ("v", "cyrillic_em"):
+            return paste_from_clipboard(ev)
+        return None
+
+    root.bind_all("<Control-KeyPress>", _on_ctrl_key)
+
+    def submit_inline_input(_ev=None) -> str:
+        entry: tk.Entry | None = widgets.get("quick_entry")  # type: ignore[assignment]
+        if entry is None:
+            return "break"
+        raw = entry.get()
+        if state.get("quick_placeholder_active") or not raw.strip():
+            return "break"
+        content = raw.strip()
+        paths = sd_clipboard.parse_existing_paths_from_text(content)
+        if paths:
+            all_created: list[str] = []
+            total_stripped = 0
+            for p in paths:
+                try:
+                    c_paths, s = _copy_path_clean_to_outbox(p)
+                    all_created.extend(c_paths)
+                    total_stripped += s
+                except OSError as e:
+                    log_event("err", f"Не удалось скопировать {os.path.basename(p)}: {e}")
+            if all_created:
+                tot_sz = sum(os.path.getsize(x) for x in all_created if os.path.isfile(x))
+                meta_note = " · без метаданных" if total_stripped else ""
+                path_preview = paths[0] if len(paths) == 1 else f"{paths[0]} (+{len(paths) - 1})"
+                if len(path_preview) > 74:
+                    path_preview = "..." + path_preview[-71:]
+                thumb = next((x for x in all_created if x.lower().endswith((".png", ".gif"))), None)
+                state["clip_preview"] = {
+                    "kind": "image" if (len(all_created) == 1 and sd_clipboard.is_image_filename(all_created[0])) else "files",
+                    "title": f"Добавлено: {len(all_created)} ф. · {fmt_size(tot_sz)}{meta_note}",
+                    "subtitle": path_preview,
+                    "thumb_path": thumb,
+                    "created_files": all_created,
+                }
+                render_clip_preview()
+                log_event("ok", f"В «отдать» добавлено файлов: {len(all_created)}{meta_note}")
+                entry.delete(0, "end")
+            else:
+                set_banner("Не удалось добавить файл по пути", "err", 5.0)
+            return "break"
+
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        try:
+            dst = unique_path(OUTBOX, f"text-{stamp}.txt")
+            with open(dst, "w", encoding="utf-8", newline="\n") as f:
+                f.write(content)
+            fname = os.path.basename(dst)
+            one_line = " ".join(content.split())
+            if len(one_line) > 72:
+                one_line = one_line[:72] + "..."
+            state["clip_preview"] = {
+                "kind": "text",
+                "title": f"Текст готов · {len(content)} симв. ({fname})",
+                "subtitle": one_line,
+                "thumb_path": None,
+                "created_files": [dst],
+            }
+            render_clip_preview()
+            log_event("ok", f"Текст добавлен в «отдать»: {fname} ({len(content)} симв.)")
+            entry.delete(0, "end")
+        except OSError as e:
+            log_event("err", f"Не удалось сохранить текст: {e}")
+            set_banner(f"Ошибка сохранения текста: {e}", "err", 6.0)
+        return "break"
+
+    def open_about_dialog() -> None:
         pal = sd_theme.THEMES[state["theme_id"]]
         dlg = tk.Toplevel(root)
-        dlg.title("Текст на телефон")
+        dlg.title("О приложении")
         dlg.configure(bg=pal.bg)
         dlg.transient(root)
         dlg.grab_set()
-        dw, dh = int(460 * scale), int(300 * scale)
+        dw, dh = int(460 * scale), int(350 * scale)
         x = root.winfo_rootx() + max(20, (root.winfo_width() - dw) // 2)
         y = root.winfo_rooty() + max(20, (root.winfo_height() - dh) // 2)
         dlg.geometry(f"{dw}x{dh}+{x}+{y}")
-        dlg.minsize(int(360 * scale), int(230 * scale))
+        dlg.resizable(False, False)
         try:
             base_res = getattr(sys, "_MEIPASS", APP_DIR)
             ico_path = os.path.join(base_res, "assets", "securedrop.ico")
@@ -1138,78 +1423,49 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
         apply_win_titlebar(pal, dlg)
         dlg.after(40, lambda: apply_win_titlebar(pal, dlg))
 
-        wrap = tk.Frame(dlg, bg=pal.bg, padx=int(16 * scale), pady=int(14 * scale))
+        wrap = tk.Frame(dlg, bg=pal.bg, padx=int(18 * scale), pady=int(16 * scale))
         wrap.pack(fill="both", expand=True)
 
+        hdr_row = tk.Frame(wrap, bg=pal.bg)
+        hdr_row.pack(fill="x")
+        tk.Label(hdr_row, text="Secure Drop", bg=pal.bg, fg=pal.text, font=(sans, 14, "bold")).pack(side="left")
+        tk.Label(
+            hdr_row, text="v2.4.0", bg=pal.accent_bg, fg=pal.accent_soft,
+            font=(mono, 9, "bold"), padx=7, pady=2,
+        ).pack(side="left", padx=(8, 0))
+
         tk.Label(
             wrap,
-            text="Текст или ссылка для телефона",
-            bg=pal.bg, fg=pal.text, font=(sans, 11, "bold"),
-        ).pack(anchor="w")
-        tk.Label(
-            wrap,
-            text="Текст попадет в папку «отдать» - на телефоне его можно скопировать в 1 нажатие (Ctrl+Enter)",
-            bg=pal.bg, fg=pal.text_muted, font=(sans, 9),
-        ).pack(anchor="w", pady=(2, int(8 * scale)))
+            text="Прямая передача файлов и буфера обмена по локальному Wi-Fi без облака и аккаунтов.",
+            bg=pal.bg, fg=pal.text_muted, font=(sans, 9), justify="left", wraplength=int(420 * scale),
+        ).pack(anchor="w", pady=(6, int(12 * scale)))
 
-        txt_box = tk.Text(
-            wrap, bg=pal.deep, fg=pal.text, insertbackground=pal.accent,
-            font=(sans, 10), relief="flat", bd=0, padx=10, pady=8, wrap="word",
-            highlightthickness=1, highlightbackground=pal.border, highlightcolor=pal.accent,
-        )
-        txt_box.pack(fill="both", expand=True)
-        txt_box.focus_set()
+        spec_border = tk.Frame(wrap, bg=pal.border, padx=1, pady=1)
+        spec_border.pack(fill="x")
+        spec = tk.Frame(spec_border, bg=pal.surface, padx=int(12 * scale), pady=int(10 * scale))
+        spec.pack(fill="x")
 
-        def paste_clip() -> None:
-            try:
-                clip = root.clipboard_get()
-            except Exception:
-                clip = ""
-            if clip:
-                txt_box.insert("insert", clip)
-                txt_box.focus_set()
-
-        def save_text(_ev=None) -> str:
-            content = txt_box.get("1.0", "end-1c").strip()
-            if not content:
-                return "break"
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            try:
-                dst = unique_path(OUTBOX, f"text-{stamp}.txt")
-                with open(dst, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(content)
-                fname = os.path.basename(dst)
-                log_event("ok", f"Текст добавлен в «отдать»: {fname} ({len(content)} симв.)")
-                set_banner(
-                    f"Текст готов ({fname}) - нажмите «Забрать с ПК» на телефоне",
-                    "ok", 8.0,
-                )
-            except OSError as e:
-                log_event("err", f"Не удалось сохранить текст: {e}")
-                set_banner(f"Ошибка сохранения текста: {e}", "err", 8.0)
-            dlg.destroy()
-            return "break"
-
-        txt_box.bind("<Control-Return>", save_text)
-        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        net_addr = f"{', '.join(ctrl.active_ips)}:{ctrl.port}" if ctrl.active_ips else "нет сети"
+        rows = [
+            ("Обмен ключами", "ML-KEM-768 (FIPS 203) + X25519 + PSK"),
+            ("Канал", "TLS 1.3 с пиннингом сертификата в QR"),
+            ("Одноразовый QR", "Ключ стирается после подключения"),
+            ("Проверка файлов", "AES-256-GCM · SHA-256 по блокам 512 КБ"),
+            ("Приватность", "Ключи только в ОЗУ · очистка EXIF/GPS/C2PA"),
+            ("Питание", awake_info),
+            ("Локальный адрес", net_addr),
+        ]
+        for k, v in rows:
+            r = tk.Frame(spec, bg=pal.surface)
+            r.pack(fill="x", pady=int(2 * scale))
+            tk.Label(r, text=k, bg=pal.surface, fg=pal.text_muted, font=(sans, 9), anchor="w").pack(side="left")
+            tk.Label(r, text=v, bg=pal.surface, fg=pal.text, font=(sans, 9, "bold"), anchor="e").pack(side="right")
 
         btn_row = tk.Frame(wrap, bg=pal.bg)
-        btn_row.pack(fill="x", pady=(int(10 * scale), 0))
-        b_clip, _ = make_btn(btn_row, "📋 Из буфера", paste_clip, "idle", pal)
-        b_clip.pack(side="left")
-        b_send, _ = make_btn(btn_row, "Сохранить в «отдать»", save_text, "primary", pal)
-        b_send.pack(side="right")
-        b_cancel, _ = make_btn(btn_row, "Отмена", dlg.destroy, "idle", pal)
-        b_cancel.pack(side="right", padx=(0, int(6 * scale)))
-
-    def on_refresh_net() -> None:
-        changed, msg = ctrl.refresh(rotate_key=False, reason="Сеть обновлена")
-        if ctrl.last_error:
-            set_banner(ctrl.last_error, "err", 10.0)
-        elif changed:
-            set_banner(f"Сеть обновлена: {', '.join(ctrl.active_ips)} - отсканируйте новый QR", "ok", 8.0)
-        else:
-            set_banner(f"Сеть актуальна: {', '.join(ctrl.active_ips)}", "info", 4.0)
+        btn_row.pack(fill="x", pady=(int(14 * scale), 0))
+        b_ok, _ = make_btn(btn_row, "Закрыть", dlg.destroy, "primary", pal)
+        b_ok.pack(side="right")
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
 
     def on_rotate_qr() -> None:
         ctrl.refresh(rotate_key=True, reason="Создан новый ключ и QR")
@@ -1303,23 +1559,17 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
         cv.create_oval(s - 2 * r, s - 2 * r, s, s, fill=c1, outline="")
         cv.create_rectangle(r, 0, s - r, s, fill=c1, outline="")
         cv.create_rectangle(0, r, s, s - r, fill=c1, outline="")
-        # Crisp white shield/card focal glyph + inner transfer arrows + 3 dots
-        pad_x = int(6 * scale)
-        pad_y = int(6 * scale)
-        card_b = int(23 * scale)
-        cv.create_rectangle(pad_x, pad_y, s - pad_x, card_b, fill="#FFFFFF", outline="")
-        # Inner mark (bidirectional bars)
-        mid = s // 2
-        bw = max(2, int(2.5 * scale))
-        cv.create_rectangle(mid - int(6 * scale), pad_y + int(4 * scale), mid + int(3 * scale), pad_y + int(4 * scale) + bw, fill=c1, outline="")
-        cv.create_rectangle(mid - int(3 * scale), pad_y + int(9 * scale), mid + int(6 * scale), pad_y + int(9 * scale) + bw, fill=c1, outline="")
-        # 3-dot signature
-        dy = int(28 * scale)
-        dr = max(1, int(1.6 * scale))
-        for dx, col in ((-int(5 * scale), "#D9EFEA" if pal.id == "journey" else "#FBD3C8"),
-                        (0, "#FFFFFF"),
-                        (int(5 * scale), "#D9EFEA" if pal.id == "journey" else "#FBD3C8")):
-            cv.create_oval(mid + dx - dr, dy - dr, mid + dx + dr, dy + dr, fill=col, outline="")
+        # Bold bidirectional transfer arrows matching securedrop.ico
+        lw = max(2, int(3.2 * scale))
+        ah = int(4.6 * scale)
+        x_l, x_r = int(8 * scale), int(25 * scale)
+        y_top, y_bot = int(12.5 * scale), int(21.5 * scale)
+        cv.create_line(x_l, y_top, x_r, y_top, fill="#FFFFFF", width=lw, capstyle="round")
+        cv.create_line(x_r - ah, y_top - ah, x_r, y_top, x_r - ah, y_top + ah, fill="#FFFFFF", width=lw, capstyle="round", joinstyle="round")
+        c2 = "#F0D080" if pal.id == "journey" else "#FFE0D6"
+        x_l2, x_r2 = int(9 * scale), int(26 * scale)
+        cv.create_line(x_r2, y_bot, x_l2, y_bot, fill=c2, width=lw, capstyle="round")
+        cv.create_line(x_l2 + ah, y_bot - ah, x_l2, y_bot, x_l2 + ah, y_bot + ah, fill=c2, width=lw, capstyle="round", joinstyle="round")
 
     widgets: dict[str, tk.Widget] = {}
 
@@ -1528,6 +1778,11 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
         apply_win_titlebar(pal)
         root.after(40, lambda p=pal: apply_win_titlebar(p))
 
+        pad_out = int(16 * scale)
+        card_gap = int(12 * scale)
+        card_pad = int(14 * scale)
+        elem_gap = int(8 * scale)
+
         # ---- Fixed Top Header Bar (56px Neuro-Slider geometry) ----
         hdr = tk.Frame(root, bg=pal.surface, height=int(56 * scale))
         hdr.pack(fill="x", side="top")
@@ -1536,7 +1791,7 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
 
         # Pack right toolbar FIRST so action buttons & theme swatches never clip off-screen
         right_hdr = tk.Frame(hdr, bg=pal.surface)
-        right_hdr.pack(side="right", padx=(int(6 * scale), int(14 * scale)), pady=int(9 * scale))
+        right_hdr.pack(side="right", padx=(elem_gap, pad_out), pady=int(9 * scale))
 
         if sys.platform == "win32":
             hs = state["hs_status"]
@@ -1547,14 +1802,14 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
             widgets["btn_hs"] = btn_hs
             widgets["b_hs"] = b_hs
 
-        b_net, _ = make_btn(right_hdr, "↻ Сеть", on_refresh_net, "idle", pal)
-        b_net.pack(side="left", padx=int(3 * scale))
         b_rot, _ = make_btn(right_hdr, "⟳ Новый QR", on_rotate_qr, "idle", pal)
         b_rot.pack(side="left", padx=int(3 * scale))
         b_out, _ = make_btn(right_hdr, "📁 Принятые", lambda: open_folder(RECEIVED), "idle", pal)
         b_out.pack(side="left", padx=int(3 * scale))
         b_box, _ = make_btn(right_hdr, "📤 Отдать", lambda: open_folder(OUTBOX), "idle", pal)
         b_box.pack(side="left", padx=int(3 * scale))
+        b_info, _ = make_btn(right_hdr, "ⓘ", open_about_dialog, "idle", pal)
+        b_info.pack(side="left", padx=int(3 * scale))
 
         # Compact Theme Swatch Pills (saves ~260px so header never clips at 125-150% DPI)
         tk.Frame(right_hdr, bg=pal.border, width=1, height=int(22 * scale)).pack(side="left", padx=int(6 * scale))
@@ -1577,7 +1832,7 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
                 w.bind("<Button-1>", lambda _e, x=tid: on_select_theme(x))
 
         left_hdr = tk.Frame(hdr, bg=pal.surface)
-        left_hdr.pack(side="left", padx=(int(16 * scale), int(8 * scale)), pady=int(8 * scale))
+        left_hdr.pack(side="left", padx=(pad_out, elem_gap), pady=int(8 * scale))
 
         badge = tk.Canvas(left_hdr, highlightthickness=0, bd=0, bg=pal.surface)
         badge.pack(side="left", padx=(0, int(10 * scale)))
@@ -1593,75 +1848,59 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
             line_cv.create_line(0, 1, int(88 * scale), 1, fill=pal.gold, width=1)
             line_cv.create_line(int(88 * scale), 1, int(124 * scale), 1, fill=pal.border, width=1)
 
-        pad_out = int(16 * scale)
-
         # ---- Status Banner (packed dynamically ONLY when active so margins stay symmetric) ----
         banner_frame = tk.Frame(root, bg=pal.bg)
         banner_lbl = tk.Label(
             banner_frame, text="", bg=pal.panel, fg=pal.text,
-            font=(sans, 10), padx=12, pady=6, anchor="w", justify="left",
+            font=(sans, 10), padx=card_pad, pady=elem_gap, anchor="w", justify="left",
         )
         banner_lbl.pack(fill="x")
         widgets["banner_frame"] = banner_frame
         widgets["banner_lbl"] = banner_lbl
 
-        # ---- Main Two-Column Content (equal margins on all 4 sides across all themes) ----
+        # ---- Main Two-Column Content (strictly equal margins & gaps across all cards) ----
         body = tk.Frame(root, bg=pal.bg)
         body.pack(fill="both", expand=True, padx=pad_out, pady=pad_out)
         widgets["body"] = body
         widgets["pad_out"] = pad_out
 
-        # Left Column: QR & Security Card
+        # Left Column: QR Card
         left_border = tk.Frame(body, bg=pal.border, padx=1, pady=1)
-        left_border.pack(side="left", fill="y", padx=(0, int(12 * scale)))
-        left_card = tk.Frame(left_border, bg=pal.surface, padx=int(14 * scale), pady=int(12 * scale))
+        left_border.pack(side="left", fill="y", padx=(0, card_gap))
+        left_card = tk.Frame(left_border, bg=pal.surface, padx=card_pad, pady=card_pad)
         left_card.pack(fill="both", expand=True)
 
         tk.Label(
-            left_card, text="Подключение телефона", bg=pal.surface, fg=pal.text,
-            font=(sans, 12, "bold"),
+            left_card, text="Подключение", bg=pal.surface, fg=pal.text,
+            font=(sans, 11, "bold"),
         ).pack(anchor="w")
         tk.Label(
-            left_card, text="Отсканируйте QR в Secure Drop (одна сеть Wi-Fi)",
+            left_card, text="Отсканируйте QR в приложении на телефоне",
             bg=pal.surface, fg=pal.text_muted, font=(sans, 9),
-        ).pack(anchor="w", pady=(2, int(6 * scale)))
-
-        # PQ Security Pill
-        pq_pill = tk.Frame(left_card, bg=pal.accent_bg, padx=9, pady=4)
-        pq_pill.pack(fill="x", pady=(0, int(6 * scale)))
-        tk.Label(
-            pq_pill, text="🛡 Шифрование: ML-KEM-768 + X25519 · TLS 1.3",
-            bg=pal.accent_bg, fg=pal.accent_soft, font=(sans, 9, "bold"),
-        ).pack(anchor="w")
+        ).pack(anchor="w", pady=(2, int(10 * scale)))
 
         # Переключатель QR: Secure Drop <-> Wi-Fi (появляется когда активна раздача с ноута)
         qr_tabs_frame = tk.Frame(left_card, bg=pal.surface)
-        qr_tabs_frame.pack(fill="x", pady=(0, int(6 * scale)))
+        qr_tabs_frame.pack(fill="x")
         widgets["qr_tabs_frame"] = qr_tabs_frame
 
         qr_size = int(224 * scale)
-        qr_wrap = tk.Frame(left_card, bg="#FFFFFF", padx=8, pady=8)
-        qr_wrap.pack()
+        qr_wrap = tk.Frame(left_card, bg="#FFFFFF", padx=elem_gap, pady=elem_gap)
+        qr_wrap.pack(pady=(elem_gap, elem_gap))
         qr_cv = tk.Canvas(qr_wrap, width=qr_size, height=qr_size, bg="#FFFFFF", highlightthickness=0)
         qr_cv.pack()
         widgets["qr_cv"] = qr_cv
         widgets["qr_size"] = qr_size
 
         ip_frame = tk.Frame(left_card, bg=pal.surface)
-        ip_frame.pack(fill="x", pady=(int(8 * scale), int(4 * scale)))
+        ip_frame.pack(fill="x")
         widgets["ip_frame"] = ip_frame
 
         qr_actions = tk.Frame(left_card, bg=pal.surface)
-        qr_actions.pack(fill="x", pady=(int(4 * scale), 0))
+        qr_actions.pack(fill="x", pady=(elem_gap, 0))
         b_toggle, btn_toggle = make_btn(qr_actions, "Скрыть QR", on_toggle_qr, "idle", pal)
         b_toggle.pack(side="left", fill="x", expand=True)
         widgets["btn_toggle"] = btn_toggle
-
-        tk.Label(
-            left_card,
-            text="Ключ хранится только в памяти\nи стирается при закрытии окна.",
-            bg=pal.surface, fg=pal.text_hint, font=(sans, 9), justify="left",
-        ).pack(anchor="w", pady=(int(8 * scale), 0))
 
         # Right Column: Live Transfers + Outbox + Session Events
         right_col = tk.Frame(body, bg=pal.bg)
@@ -1669,45 +1908,45 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
 
         # Card 1: Active Transfer Status
         act_border = tk.Frame(right_col, bg=pal.border, padx=1, pady=1)
-        act_border.pack(fill="x", pady=(0, int(10 * scale)))
-        act_card = tk.Frame(act_border, bg=pal.surface, padx=int(14 * scale), pady=int(12 * scale))
+        act_border.pack(fill="x", pady=(0, card_gap))
+        act_card = tk.Frame(act_border, bg=pal.surface, padx=card_pad, pady=card_pad)
         act_card.pack(fill="x")
 
         act_hdr = tk.Frame(act_card, bg=pal.surface)
         act_hdr.pack(fill="x")
-        net_pill = tk.Label(act_hdr, text="", bg=pal.ok_bg, fg=pal.ok, font=(mono, 9, "bold"), padx=8, pady=2)
+        net_pill = tk.Label(act_hdr, text="", bg=pal.ok_bg, fg=pal.ok, font=(sans, 9, "bold"), padx=elem_gap, pady=2)
         net_pill.pack(side="right")
-        tk.Label(act_hdr, text="Активные передачи", bg=pal.surface, fg=pal.text, font=(sans, 12, "bold")).pack(side="left")
+        tk.Label(act_hdr, text="Передача", bg=pal.surface, fg=pal.text, font=(sans, 11, "bold")).pack(side="left")
         widgets["net_pill"] = net_pill
 
         act_detail = tk.Label(
             act_card, text="Ожидание подключения телефона...", bg=pal.surface, fg=pal.text_muted,
             font=(sans, 10), anchor="w", justify="left",
         )
-        act_detail.pack(fill="x", pady=(int(6 * scale), int(6 * scale)))
+        act_detail.pack(fill="x", pady=(elem_gap, elem_gap))
         widgets["act_detail"] = act_detail
 
         prog_cv = tk.Canvas(act_card, height=int(8 * scale), bg=pal.deep, highlightthickness=0)
         prog_cv.pack(fill="x")
         widgets["prog_cv"] = prog_cv
 
-        # Optional 1-click bar when text arrives from phone (hidden until a .txt arrives)
-        rx_text_bar = tk.Frame(act_card, bg=pal.accent_bg, padx=int(10 * scale), pady=int(7 * scale))
-        b_rx_close, _ = make_btn(rx_text_bar, "✕", dismiss_last_rx_text, "idle", pal)
+        # Optional 1-click bar when text/photo/file arrives from phone
+        rx_text_bar = tk.Frame(act_card, bg=pal.accent_bg, padx=int(10 * scale), pady=elem_gap)
+        b_rx_close, _ = make_btn(rx_text_bar, "✕", dismiss_last_rx_item, "idle", pal)
         b_rx_close.pack(side="right")
-        b_rx_copy, _ = make_btn(rx_text_bar, "📋 Скопировать", copy_last_rx_text, "primary", pal)
-        b_rx_copy.pack(side="right", padx=(0, int(5 * scale)))
+        b_rx_copy, _ = make_btn(rx_text_bar, "📋 В буфер", copy_last_rx_item, "primary", pal)
+        b_rx_copy.pack(side="right", padx=(0, elem_gap))
         rx_text_lbl = tk.Label(
             rx_text_bar, text="", bg=pal.accent_bg, fg=pal.text, font=(sans, 9), anchor="w", justify="left",
         )
-        rx_text_lbl.pack(side="left", fill="x", expand=True, padx=(0, int(8 * scale)))
+        rx_text_lbl.pack(side="left", fill="x", expand=True, padx=(0, elem_gap))
         widgets["rx_text_bar"] = rx_text_bar
         widgets["rx_text_lbl"] = rx_text_lbl
 
         # Card 2: Outbox («отдать») Quick Actions
         out_border = tk.Frame(right_col, bg=pal.border, padx=1, pady=1)
-        out_border.pack(fill="x", pady=(0, int(10 * scale)))
-        out_card = tk.Frame(out_border, bg=pal.surface, padx=int(14 * scale), pady=int(11 * scale))
+        out_border.pack(fill="x", pady=(0, card_gap))
+        out_card = tk.Frame(out_border, bg=pal.surface, padx=card_pad, pady=card_pad)
         out_card.pack(fill="x")
 
         out_row = tk.Frame(out_card, bg=pal.surface)
@@ -1715,25 +1954,81 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
         # Pack buttons FIRST so they are never pushed off-screen on narrower windows
         b_add, _ = make_btn(out_row, "+ Файлы", add_outbox_files, "primary", pal)
         b_add.pack(side="right")
-        b_txt, _ = make_btn(out_row, "✎ Текст", open_send_text_dialog, "idle", pal)
-        b_txt.pack(side="right", padx=(0, int(6 * scale)))
         out_info = tk.Frame(out_row, bg=pal.surface)
-        out_info.pack(side="left", fill="x", expand=True, padx=(0, int(8 * scale)))
-        tk.Label(out_info, text="Папка «отдать» (ПК → телефон)", bg=pal.surface, fg=pal.text, font=(sans, 11, "bold")).pack(anchor="w")
+        out_info.pack(side="left", fill="x", expand=True, padx=(0, elem_gap))
+        tk.Label(out_info, text="Отдать на телефон", bg=pal.surface, fg=pal.text, font=(sans, 11, "bold")).pack(anchor="w")
         out_sub = tk.Label(out_info, text="", bg=pal.surface, fg=pal.text_muted, font=(sans, 9), anchor="w")
         out_sub.pack(anchor="w", fill="x")
         widgets["out_sub"] = out_sub
 
+        # Inline input row (type/paste manually) + 1-click "Вставить" (pastes latest clipboard item)
+        paste_row = tk.Frame(out_card, bg=pal.surface)
+        paste_row.pack(fill="x", pady=(int(10 * scale), 0))
+        b_paste, _ = make_btn(paste_row, "📋 Вставить", lambda: paste_from_clipboard(None), "idle", pal)
+        b_paste.pack(side="right")
+        b_send_txt, _ = make_btn(paste_row, "Добавить", submit_inline_input, "idle", pal)
+        b_send_txt.pack(side="right", padx=(0, elem_gap))
+
+        entry_border = tk.Frame(paste_row, bg=pal.border, padx=1, pady=1)
+        entry_border.pack(side="left", fill="both", expand=True, padx=(0, elem_gap))
+        entry_inner = tk.Frame(entry_border, bg=pal.deep, padx=int(10 * scale), pady=int(5 * scale))
+        entry_inner.pack(fill="both", expand=True)
+        quick_entry = tk.Entry(
+            entry_inner, bg=pal.deep, fg=pal.text_hint, insertbackground=pal.accent,
+            font=(sans, 10), relief="flat", bd=0, highlightthickness=0,
+        )
+        quick_entry.pack(fill="both", expand=True)
+        placeholder_txt = "Текст, ссылка или путь (Enter)..."
+        quick_entry.insert(0, placeholder_txt)
+        state["quick_placeholder_active"] = True
+
+        def _on_q_focus_in(_e) -> None:
+            if state.get("quick_placeholder_active"):
+                quick_entry.delete(0, "end")
+                quick_entry.configure(fg=pal.text)
+                state["quick_placeholder_active"] = False
+
+        def _on_q_focus_out(_e) -> None:
+            if not quick_entry.get().strip():
+                quick_entry.delete(0, "end")
+                quick_entry.insert(0, placeholder_txt)
+                quick_entry.configure(fg=pal.text_hint)
+                state["quick_placeholder_active"] = True
+
+        quick_entry.bind("<FocusIn>", _on_q_focus_in)
+        quick_entry.bind("<FocusOut>", _on_q_focus_out)
+        quick_entry.bind("<Return>", submit_inline_input)
+        widgets["quick_entry"] = quick_entry
+
+        # Inline preview strip shown right after Ctrl+V paste (thumbnail / file count + path / text)
+        clip_prev_bar = tk.Frame(out_card, bg=pal.raised, padx=int(10 * scale), pady=elem_gap)
+        b_cp_close, _ = make_btn(clip_prev_bar, "✕", dismiss_clip_preview, "idle", pal)
+        b_cp_close.pack(side="right")
+        b_cp_undo, _ = make_btn(clip_prev_bar, "Убрать", undo_clip_preview, "idle", pal)
+        b_cp_undo.pack(side="right", padx=(0, elem_gap))
+        clip_prev_thumb = tk.Label(clip_prev_bar, bg=pal.raised, fg=pal.accent_soft)
+        clip_prev_thumb.pack(side="left", padx=(0, elem_gap))
+        clip_prev_txt = tk.Frame(clip_prev_bar, bg=pal.raised)
+        clip_prev_txt.pack(side="left", fill="x", expand=True, padx=(0, elem_gap))
+        clip_prev_title = tk.Label(clip_prev_txt, text="", bg=pal.raised, fg=pal.text, font=(sans, 9, "bold"), anchor="w")
+        clip_prev_title.pack(anchor="w", fill="x")
+        clip_prev_sub = tk.Label(clip_prev_txt, text="", bg=pal.raised, fg=pal.text_muted, font=(mono, 8), anchor="w")
+        clip_prev_sub.pack(anchor="w", fill="x")
+        widgets["clip_prev_bar"] = clip_prev_bar
+        widgets["clip_prev_thumb"] = clip_prev_thumb
+        widgets["clip_prev_title"] = clip_prev_title
+        widgets["clip_prev_sub"] = clip_prev_sub
+        render_clip_preview()
+
         # Card 3: Live Session Log (RAM-only)
         log_border = tk.Frame(right_col, bg=pal.border, padx=1, pady=1)
         log_border.pack(fill="both", expand=True)
-        log_card = tk.Frame(log_border, bg=pal.surface, padx=int(14 * scale), pady=int(11 * scale))
+        log_card = tk.Frame(log_border, bg=pal.surface, padx=card_pad, pady=card_pad)
         log_card.pack(fill="both", expand=True)
 
         log_hdr = tk.Frame(log_card, bg=pal.surface)
-        log_hdr.pack(fill="x", pady=(0, int(6 * scale)))
-        tk.Label(log_hdr, text=f"Питание: {awake_info}", bg=pal.surface, fg=pal.text_hint, font=(sans, 9)).pack(side="right")
-        tk.Label(log_hdr, text="События сеанса", bg=pal.surface, fg=pal.text, font=(sans, 11, "bold")).pack(side="left")
+        log_hdr.pack(fill="x", pady=(0, elem_gap))
+        tk.Label(log_hdr, text="События", bg=pal.surface, fg=pal.text, font=(sans, 11, "bold")).pack(side="left")
 
         log_cv = tk.Canvas(
             log_card, bg=pal.deep, bd=0,
@@ -1919,7 +2214,7 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
             b_ttl = qr_cv.bbox(i_ttl) or (0, 0, 0, b_ico[3] + 44)
             i_sub = qr_cv.create_text(
                 cx, b_ttl[3] + gap2, anchor="n",
-                text=f"Адрес: {paired_ip}\nДругой телефон подключиться не сможет.\n\nЕсли это не вы - нажмите\n«Сбросить и показать новый QR».",
+                text="Другой телефон подключиться не сможет.\n\nЕсли это не вы - нажмите\n«Сбросить и показать новый QR».",
                 fill=pal.text_secondary, font=(sans, 9), justify="center", width=max_w,
             )
             b_sub = qr_cv.bbox(i_sub) or (0, 0, 0, b_ttl[3] + 80)
@@ -1928,8 +2223,8 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
             for it in (i_ico, i_ttl, i_sub):
                 qr_cv.move(it, 0, dy)
             tk.Label(
-                ip_frame, text=f"Сессия активна: {paired_ip} (1/1)",
-                bg=pal.surface, fg=pal.ok, font=(mono, 10, "bold"),
+                ip_frame, text="Сессия активна (1/1)",
+                bg=pal.surface, fg=pal.ok, font=(sans, 9, "bold"),
             ).pack(anchor="w")
             return
 
@@ -1941,7 +2236,7 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
             qr_cv.configure(bg=pal.deep)
             qr_cv.create_text(
                 qr_size // 2, qr_size // 2,
-                text="Нет сети Wi-Fi.\nПодключитесь и нажмите\n«↻ Сеть».",
+                text="Нет сети Wi-Fi.\nПодключитесь и нажмите\n«⟳ Новый QR».",
                 fill=pal.text_muted, font=(sans, 11), justify="center",
                 width=max(120, qr_size - int(22 * scale)),
             )
@@ -1952,24 +2247,20 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
             state["selected_ip"] = ips[0]
         cur_link = dict(links)[state["selected_ip"]]
 
-        # IP selector pills
+        # Show adapter selector only when multiple networks are active
         if len(links) > 1:
-            tk.Label(ip_frame, text="Адрес ПК:", bg=pal.surface, fg=pal.text_muted, font=(sans, 9)).pack(anchor="w")
+            tk.Label(ip_frame, text="Сеть:", bg=pal.surface, fg=pal.text_muted, font=(sans, 9)).pack(anchor="w")
             row = tk.Frame(ip_frame, bg=pal.surface)
             row.pack(fill="x", pady=(3, 0))
-            for ip in ips:
+            for idx_ip, ip in enumerate(ips, 1):
                 active = ip == state["selected_ip"]
+                lbl = "Точка доступа" if ip.startswith("192.168.137.") else f"Wi-Fi {idx_ip}"
                 b, _ = make_btn(
-                    row, ip,
+                    row, lbl,
                     lambda x=ip: (state.__setitem__("selected_ip", x), redraw_qr()),
                     "active" if active else "idle", pal,
                 )
                 b.pack(side="left", padx=(0, 6))
-        else:
-            tk.Label(
-                ip_frame, text=f"Адрес ПК: {ips[0]}:{ctrl.port}",
-                bg=pal.surface, fg=pal.text_muted, font=(mono, 10),
-            ).pack(anchor="w")
 
         qr_cv.delete("all")
         if not state["qr_visible"]:
@@ -2017,7 +2308,7 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
         if paired_now != state["seen_paired"]:
             state["seen_paired"] = paired_now
             if paired_now:
-                set_banner(f"Телефон подключен ({paired_ip}) - QR закрыт для других", "ok", 9.0)
+                set_banner("Телефон подключен - QR закрыт для других", "ok", 9.0)
             redraw_qr()
 
         # Auto-update QR when network watcher detects Wi-Fi change
@@ -2029,7 +2320,7 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
                 if ctrl.last_error:
                     set_banner(ctrl.last_error, "err", 12.0)
                 else:
-                    set_banner(f"Сеть изменилась: {', '.join(ctrl.active_ips)} - QR обновлен", "ok", 10.0)
+                    set_banner("Сеть изменилась - QR обновлен", "ok", 10.0)
             redraw_qr()
 
         # Banner (only takes space when active, keeping equal 4-side margins at rest)
@@ -2047,12 +2338,14 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
         elif b_frame.winfo_ismapped():
             b_frame.pack_forget()
 
-        # Network pill
+        # Network status pill (no raw IP clutter on main screen)
         net_pill: tk.Label = widgets["net_pill"]  # type: ignore[assignment]
-        if ctrl.active_ips:
-            net_pill.configure(text=f"● {ctrl.active_ips[0]}:{ctrl.port}", bg=pal.ok_bg, fg=pal.ok)
+        if paired_now:
+            net_pill.configure(text="● Телефон подключен", bg=pal.ok_bg, fg=pal.ok)
+        elif ctrl.active_ips:
+            net_pill.configure(text="● Готов к подключению", bg=pal.ok_bg, fg=pal.ok)
         else:
-            net_pill.configure(text="● нет сети", bg=pal.err_bg, fg=pal.err)
+            net_pill.configure(text="● Нет сети", bg=pal.err_bg, fg=pal.err)
 
         # Active transfers
         with LOCK:
@@ -2062,16 +2355,23 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
             ]
             done_count = len(DONE)
             rx_cum = SESSION_RX_BYTES
-            rx_txt_seq = int(LAST_RX_TEXT.get("seq") or 0)  # type: ignore[arg-type]
-            rx_txt_val = str(LAST_RX_TEXT.get("text") or "")
+            rx_seq = int(LAST_RX_ITEM.get("seq") or 0)  # type: ignore[arg-type]
+            rx_kind = str(LAST_RX_ITEM.get("kind") or "")
+            rx_name = str(LAST_RX_ITEM.get("name") or "")
+            rx_txt_val = str(LAST_RX_ITEM.get("text") or "")
 
         rx_text_bar: tk.Frame = widgets["rx_text_bar"]  # type: ignore[assignment]
         rx_text_lbl: tk.Label = widgets["rx_text_lbl"]  # type: ignore[assignment]
-        if rx_txt_seq > state["dismissed_rx_seq"] and rx_txt_val:
-            one_line = " ".join(rx_txt_val.split())
-            if len(one_line) > 58:
-                one_line = one_line[:58] + "…"
-            rx_text_lbl.configure(text=f"💬 Текст с телефона: {one_line}")
+        if rx_seq > state["dismissed_rx_seq"] and rx_kind:
+            if rx_kind == "text":
+                one_line = " ".join(rx_txt_val.split())
+                if len(one_line) > 54:
+                    one_line = one_line[:54] + "..."
+                rx_text_lbl.configure(text=f"💬 Текст: {one_line}")
+            elif rx_kind == "image":
+                rx_text_lbl.configure(text=f"🖼 Фото: {rx_name}")
+            else:
+                rx_text_lbl.configure(text=f"📎 Файл: {rx_name}")
             if not rx_text_bar.winfo_ismapped():
                 rx_text_bar.pack(fill="x", pady=(int(8 * scale), 0))
         elif rx_text_bar.winfo_ismapped():
@@ -2115,9 +2415,9 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
             ]
             out_sub: tk.Label = widgets["out_sub"]  # type: ignore[assignment]
             if out_files:
-                out_sub.configure(text=f"Готово к отправке: {len(out_files)} ф. ({fmt_size(sum(out_files))})")
+                out_sub.configure(text=f"Готово: {len(out_files)} ф. ({fmt_size(sum(out_files))})")
             else:
-                out_sub.configure(text="Пусто - добавьте файлы или текст для отправки на телефон")
+                out_sub.configure(text="Пусто - добавьте файлы или вставьте из буфера")
         except OSError:
             pass
 

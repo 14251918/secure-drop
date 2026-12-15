@@ -1,5 +1,7 @@
 package com.securedrop.app.explorer
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -46,6 +48,31 @@ enum class OpenFileResult {
     NOT_FOUND,
     NO_APP_FOUND
 }
+
+data class ClipboardImportResult(
+    val files: List<SelectedFile> = emptyList(),
+    val text: String? = null,
+    val strippedImages: Int = 0,
+    val sourcePaths: List<String> = emptyList()
+)
+
+data class FileOpResult(
+    val okCount: Int,
+    val failedNames: List<String>,
+    val message: String,
+    val affectedPaths: Set<String> = emptySet()
+)
+
+enum class BatchRenameMode {
+    TEMPLATE,
+    REPLACE
+}
+
+data class BatchRenamePreviewItem(
+    val sourcePath: String,
+    val oldName: String,
+    val newName: String
+)
 
 object FileExplorerRepo {
     private const val MAX_RECURSIVE_FILES = 2000
@@ -541,5 +568,685 @@ object FileExplorerRepo {
         } catch (_: Exception) {
             null
         }
+    }
+
+    /** Losslessly strips all PNG metadata chunks (tEXt, iTXt, zTXt, eXIf, tIME, c2pa, iCCP, etc.). */
+    fun stripPngMetadata(data: ByteArray): ByteArray {
+        val sig = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        if (data.size < 8) return data
+        for (i in 0 until 8) if (data[i] != sig[i]) return data
+        val keep = setOf("IHDR", "PLTE", "IDAT", "IEND", "tRNS")
+        val out = java.io.ByteArrayOutputStream(data.size)
+        out.write(sig)
+        var pos = 8
+        while (pos + 12 <= data.size) {
+            val len = ((data[pos].toInt() and 0xFF) shl 24) or
+                ((data[pos + 1].toInt() and 0xFF) shl 16) or
+                ((data[pos + 2].toInt() and 0xFF) shl 8) or
+                (data[pos + 3].toInt() and 0xFF)
+            if (len < 0) return data
+            val ctype = String(data, pos + 4, 4, Charsets.US_ASCII)
+            val end = pos + 12 + len
+            if (end > data.size) return data
+            if (ctype in keep) {
+                out.write(data, pos, 12 + len)
+            }
+            pos = end
+            if (ctype == "IEND") break
+        }
+        return if (out.size() > 8) out.toByteArray() else data
+    }
+
+    /** Losslessly strips JPEG APP1..APP15 (EXIF, GPS, XMP, ICC, C2PA) and COM comment segments. */
+    fun stripJpegMetadata(data: ByteArray): ByteArray {
+        if (data.size < 4 || (data[0].toInt() and 0xFF) != 0xFF || (data[1].toInt() and 0xFF) != 0xD8) {
+            return data
+        }
+        val out = java.io.ByteArrayOutputStream(data.size)
+        out.write(0xFF); out.write(0xD8)
+        var pos = 2
+        while (pos < data.size) {
+            if ((data[pos].toInt() and 0xFF) != 0xFF) return data
+            while (pos < data.size && (data[pos].toInt() and 0xFF) == 0xFF) pos++
+            if (pos >= data.size) break
+            val marker = data[pos].toInt() and 0xFF
+            pos++
+            if (marker == 0xD9) {
+                out.write(0xFF); out.write(0xD9)
+                break
+            }
+            if (marker == 0xDA) {
+                out.write(0xFF); out.write(0xDA)
+                out.write(data, pos, data.size - pos)
+                break
+            }
+            if (marker == 0x01 || marker in 0xD0..0xD7) {
+                out.write(0xFF); out.write(marker)
+                continue
+            }
+            if (pos + 2 > data.size) return data
+            val segLen = ((data[pos].toInt() and 0xFF) shl 8) or (data[pos + 1].toInt() and 0xFF)
+            if (segLen < 2 || pos + segLen > data.size) return data
+            if (marker !in 0xE1..0xEF && marker != 0xFE) {
+                out.write(0xFF); out.write(marker)
+                out.write(data, pos, segLen)
+            }
+            pos += segLen
+        }
+        return out.toByteArray()
+    }
+
+    /** Losslessly strips EXIF, XMP, and ICCP chunks from RIFF/WebP files. */
+    fun stripWebpMetadata(data: ByteArray): ByteArray {
+        if (data.size < 12) return data
+        if (String(data, 0, 4, Charsets.US_ASCII) != "RIFF" ||
+            String(data, 8, 4, Charsets.US_ASCII) != "WEBP"
+        ) return data
+        val drop = setOf("EXIF", "XMP ", "ICCP")
+        val chunks = java.io.ByteArrayOutputStream(data.size)
+        var pos = 12
+        while (pos + 8 <= data.size) {
+            val fourcc = String(data, pos, 4, Charsets.US_ASCII)
+            val clen = (data[pos + 4].toInt() and 0xFF) or
+                ((data[pos + 5].toInt() and 0xFF) shl 8) or
+                ((data[pos + 6].toInt() and 0xFF) shl 16) or
+                ((data[pos + 7].toInt() and 0xFF) shl 24)
+            if (clen < 0) return data
+            val padded = clen + (clen and 1)
+            val end = pos + 8 + padded
+            if (end > data.size) return data
+            if (fourcc !in drop) {
+                if (fourcc == "VP8X" && clen >= 10) {
+                    val vp8x = data.copyOfRange(pos + 8, pos + 8 + clen)
+                    vp8x[0] = (vp8x[0].toInt() and ((1 shl 5) or (1 shl 3) or (1 shl 2)).inv()).toByte()
+                    chunks.write(data, pos, 8)
+                    chunks.write(vp8x)
+                    if ((clen and 1) != 0) chunks.write(0)
+                } else {
+                    chunks.write(data, pos, 8 + padded)
+                }
+            }
+            pos = end
+        }
+        val body = chunks.toByteArray()
+        val riffSize = 4 + body.size
+        val out = java.io.ByteArrayOutputStream(12 + body.size)
+        out.write("RIFF".toByteArray(Charsets.US_ASCII))
+        out.write(riffSize and 0xFF)
+        out.write((riffSize ushr 8) and 0xFF)
+        out.write((riffSize ushr 16) and 0xFF)
+        out.write((riffSize ushr 24) and 0xFF)
+        out.write("WEBP".toByteArray(Charsets.US_ASCII))
+        out.write(body)
+        return out.toByteArray()
+    }
+
+    fun stripImageMetadataBytes(data: ByteArray, fileName: String): ByteArray {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return when {
+            ext == "png" || (data.size >= 8 && (data[0].toInt() and 0xFF) == 0x89 && data[1] == 0x50.toByte()) ->
+                stripPngMetadata(data)
+            ext == "jpg" || ext == "jpeg" || (data.size >= 2 && (data[0].toInt() and 0xFF) == 0xFF && (data[1].toInt() and 0xFF) == 0xD8) ->
+                stripJpegMetadata(data)
+            ext == "webp" || (data.size >= 12 && String(data, 0, 4, Charsets.US_ASCII) == "RIFF" && String(data, 8, 4, Charsets.US_ASCII) == "WEBP") ->
+                stripWebpMetadata(data)
+            else -> data
+        }
+    }
+
+    private fun parseExistingLocalPaths(raw: String): List<File> {
+        val lines = raw.replace("\r\n", "\n").split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+        if (lines.isEmpty() || lines.size > 200) return emptyList()
+        val out = ArrayList<File>(lines.size)
+        for (ln in lines) {
+            var p = ln
+            if (p.length >= 2 && p.first() == p.last() && (p.first() == '"' || p.first() == '\'')) {
+                p = p.substring(1, p.length - 1).trim()
+            }
+            if (p.startsWith("file://", ignoreCase = true)) {
+                p = Uri.parse(p).path.orEmpty()
+            }
+            if (!p.startsWith("/")) return emptyList()
+            val f = File(p)
+            if (f.exists() && f.canRead()) {
+                out.add(f)
+            } else {
+                return emptyList()
+            }
+        }
+        return out
+    }
+
+    private fun writeCleanClipImage(clipDir: File, rawBytes: ByteArray, fileName: String, mime: String?): Pair<File, String> {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        val cleanName: String
+        val cleanBytes: ByteArray
+        if (ext in setOf("png", "jpg", "jpeg", "webp")) {
+            cleanName = fileName
+            cleanBytes = stripImageMetadataBytes(rawBytes, fileName)
+        } else if (mime?.startsWith("image/") == true || ext in ExplorerEntry.IMAGE_EXTS) {
+            // Re-encode uncommon formats (HEIC/BMP) to clean PNG with zero EXIF/XMP
+            val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+            if (bmp != null) {
+                val baos = java.io.ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                bmp.recycle()
+                val base = fileName.substringBeforeLast('.')
+                cleanName = "$base.png"
+                cleanBytes = stripPngMetadata(baos.toByteArray())
+            } else {
+                cleanName = fileName
+                cleanBytes = rawBytes
+            }
+        } else {
+            cleanName = fileName
+            cleanBytes = rawBytes
+        }
+        val outFile = File(clipDir, "${System.currentTimeMillis()}_${cleanName.replace('/', '_')}")
+        outFile.writeBytes(cleanBytes)
+        return outFile to cleanName
+    }
+
+    /**
+     * Imports photos/files/paths/text from Android clipboard into send queue,
+     * stripping all EXIF/XMP/C2PA/comment metadata from images automatically.
+     */
+    suspend fun readClipboardForSend(ctx: Context): ClipboardImportResult = withContext(Dispatchers.IO) {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return@withContext ClipboardImportResult()
+        val clip = cm.primaryClip ?: return@withContext ClipboardImportResult()
+        importClipData(ctx, clip)
+    }
+
+    /**
+     * Imports any ClipData (from keyboard rich-paste / Gboard clipboard / drag-and-drop / Ctrl+V),
+     * stripping EXIF/GPS/XMP/C2PA/comment metadata from images automatically.
+     */
+    suspend fun importClipData(ctx: Context, clip: ClipData): ClipboardImportResult = withContext(Dispatchers.IO) {
+        if (clip.itemCount <= 0) return@withContext ClipboardImportResult()
+
+        val clipDir = File(ctx.cacheDir, "clip").apply { mkdirs() }
+        val cutoff = System.currentTimeMillis() - 12 * 3600_000L
+        clipDir.listFiles()?.forEach { if (it.lastModified() < cutoff) it.delete() }
+
+        val files = ArrayList<SelectedFile>()
+        val sourcePaths = ArrayList<String>()
+        var stripped = 0
+        var plainText: String? = null
+
+        for (i in 0 until clip.itemCount) {
+            val item = clip.getItemAt(i)
+            val uri = item.uri
+            if (uri != null) {
+                try {
+                    val mime = ctx.contentResolver.getType(uri)
+                    var displayName: String? = null
+                    ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) displayName = c.getString(0)
+                    }
+                    val guessedExt = mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) } ?: "bin"
+                    val name = displayName?.takeIf { it.isNotBlank() } ?: "clipboard-${System.currentTimeMillis()}.$guessedExt"
+                    val ext = name.substringAfterLast('.', "").lowercase()
+                    val isImg = mime?.startsWith("image/") == true || ext in ExplorerEntry.IMAGE_EXTS
+                    if (isImg) {
+                        val raw = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: continue
+                        val (outFile, cleanName) = writeCleanClipImage(clipDir, raw, name, mime)
+                        stripped++
+                        files.add(
+                            SelectedFile(
+                                id = "clip:${outFile.absolutePath}",
+                                name = cleanName,
+                                size = outFile.length(),
+                                filePath = outFile.absolutePath,
+                                lastModified = outFile.lastModified()
+                            )
+                        )
+                    } else {
+                        val outFile = File(clipDir, "${System.currentTimeMillis()}_${name.replace('/', '_')}")
+                        ctx.contentResolver.openInputStream(uri)?.use { ins ->
+                            outFile.outputStream().use { outs -> ins.copyTo(outs, 64 * 1024) }
+                        } ?: continue
+                        files.add(
+                            SelectedFile(
+                                id = "clip:${outFile.absolutePath}",
+                                name = name,
+                                size = outFile.length(),
+                                filePath = outFile.absolutePath,
+                                lastModified = outFile.lastModified()
+                            )
+                        )
+                    }
+                } catch (_: Exception) {}
+                continue
+            }
+
+            val text = item.coerceToText(ctx)?.toString()?.trim().orEmpty()
+            if (text.isEmpty()) continue
+            val res = importLocalPathsText(ctx, text)
+            if (res.files.isNotEmpty()) {
+                files.addAll(res.files)
+                sourcePaths.addAll(res.sourcePaths)
+                stripped += res.strippedImages
+            } else if (plainText == null) {
+                plainText = text
+            }
+        }
+        ClipboardImportResult(files = files, text = plainText, strippedImages = stripped, sourcePaths = sourcePaths)
+    }
+
+    /** If [raw] consists solely of 1+ existing local file/folder paths, imports them (stripping image metadata). */
+    suspend fun importLocalPathsText(ctx: Context, raw: String): ClipboardImportResult = withContext(Dispatchers.IO) {
+        val localPaths = parseExistingLocalPaths(raw)
+        if (localPaths.isEmpty()) return@withContext ClipboardImportResult()
+        val clipDir = File(ctx.cacheDir, "clip").apply { mkdirs() }
+        val files = ArrayList<SelectedFile>()
+        var stripped = 0
+        for (f in localPaths) {
+            if (f.isFile) {
+                val ext = f.extension.lowercase()
+                if (ext in setOf("png", "jpg", "jpeg", "webp") && f.length() <= 64L * 1024 * 1024) {
+                    try {
+                        val (outFile, cleanName) = writeCleanClipImage(clipDir, f.readBytes(), f.name, null)
+                        stripped++
+                        files.add(
+                            SelectedFile(
+                                id = "clip:${outFile.absolutePath}",
+                                name = cleanName,
+                                size = outFile.length(),
+                                filePath = outFile.absolutePath,
+                                lastModified = outFile.lastModified()
+                            )
+                        )
+                    } catch (_: Exception) {}
+                } else {
+                    files.add(
+                        SelectedFile(
+                            id = "file:${f.absolutePath}",
+                            name = f.name,
+                            size = f.length(),
+                            filePath = f.absolutePath,
+                            lastModified = f.lastModified()
+                        )
+                    )
+                }
+            } else if (f.isDirectory) {
+                val (collected, _) = collectFolder(f.absolutePath)
+                for (sf in collected) {
+                    val srcFile = sf.filePath?.let { File(it) }
+                    val ext = srcFile?.extension?.lowercase().orEmpty()
+                    if (srcFile != null && ext in setOf("png", "jpg", "jpeg", "webp") && srcFile.length() <= 64L * 1024 * 1024) {
+                        try {
+                            val (outFile, _) = writeCleanClipImage(clipDir, srcFile.readBytes(), srcFile.name, null)
+                            stripped++
+                            files.add(sf.copy(id = "clip:${outFile.absolutePath}", filePath = outFile.absolutePath, size = outFile.length()))
+                        } catch (_: Exception) {
+                            files.add(sf)
+                        }
+                    } else {
+                        files.add(sf)
+                    }
+                }
+            }
+        }
+        return@withContext ClipboardImportResult(
+            files = files,
+            strippedImages = stripped,
+            sourcePaths = localPaths.map { it.absolutePath }
+        )
+    }
+
+    /**
+     * Copies a received image/file to Android clipboard as a FileProvider URI.
+     * Images are copied via a metadata-stripped clean file in cacheDir/clip_share/.
+     */
+    suspend fun copyReceivedFileToClipboard(
+        ctx: Context,
+        filePath: String?,
+        uriString: String?,
+        fileName: String,
+        isImage: Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@withContext false
+        val shortName = fileName.substringAfterLast('/')
+        try {
+            val targetUri: Uri = if (isImage) {
+                val shareDir = File(ctx.cacheDir, "clip_share").apply { mkdirs() }
+                val cutoff = System.currentTimeMillis() - 12 * 3600_000L
+                shareDir.listFiles()?.forEach { if (it.lastModified() < cutoff) it.delete() }
+                val raw = when {
+                    filePath != null && File(filePath).isFile -> File(filePath).readBytes()
+                    uriString != null -> ctx.contentResolver.openInputStream(Uri.parse(uriString))?.use { it.readBytes() }
+                    else -> null
+                } ?: return@withContext false
+                val (cleanFile, _) = writeCleanClipImage(shareDir, raw, shortName, null)
+                FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", cleanFile)
+            } else {
+                when {
+                    filePath != null && File(filePath).isFile ->
+                        FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", File(filePath))
+                    uriString != null -> Uri.parse(uriString)
+                    else -> return@withContext false
+                }
+            }
+            val clip = ClipData.newUri(ctx.contentResolver, shortName, targetUri)
+            cm.setPrimaryClip(clip)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // ---------- Built-in File Manager Operations (Copy / Cut / Paste / Rename / Delete / New Folder) ----------
+
+    internal fun uniqueTargetFile(destDir: File, rawName: String): File {
+        val candidate = File(destDir, rawName)
+        if (!candidate.exists()) return candidate
+        val dot = rawName.lastIndexOf('.')
+        val hasExt = dot > 0 && dot < rawName.length - 1
+        val base = if (hasExt) rawName.substring(0, dot) else rawName
+        val ext = if (hasExt) rawName.substring(dot) else ""
+        var n = 1
+        while (true) {
+            val next = File(destDir, "$base ($n)$ext")
+            if (!next.exists()) return next
+            n++
+        }
+    }
+
+    private fun isValidEntryName(name: String): Boolean {
+        if (name.isEmpty() || name == "." || name == "..") return false
+        if (name.contains('/') || name.contains('\\') || name.contains('\u0000')) return false
+        return true
+    }
+
+    private fun scanPaths(ctx: Context?, paths: Collection<String>) {
+        if (ctx == null || paths.isEmpty()) return
+        try {
+            MediaScannerConnection.scanFile(ctx, paths.toTypedArray(), null, null)
+        } catch (_: Exception) {}
+    }
+
+    private fun copyRecursivelySafe(src: File, dst: File): Boolean {
+        return try {
+            if (src.isDirectory) {
+                if (!dst.exists() && !dst.mkdirs()) return false
+                val children = src.listFiles() ?: emptyArray()
+                for (child in children) {
+                    if (!copyRecursivelySafe(child, File(dst, child.name))) return false
+                }
+                true
+            } else {
+                dst.parentFile?.mkdirs()
+                src.inputStream().use { inp ->
+                    dst.outputStream().use { out -> inp.copyTo(out, 1 shl 18) }
+                }
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun createFolder(dirPath: String, rawName: String): Pair<File?, String?> = withContext(Dispatchers.IO) {
+        val clean = rawName.trim()
+        if (!isValidEntryName(clean)) return@withContext Pair(null, "Некорректное имя папки")
+        val target = File(dirPath, clean)
+        if (target.exists()) return@withContext Pair(null, "Уже существует: $clean")
+        if (target.mkdirs()) Pair(target, null) else Pair(null, "Не удалось создать папку")
+    }
+
+    suspend fun renameEntry(ctx: Context?, path: String, rawNewName: String): Pair<File?, String?> = withContext(Dispatchers.IO) {
+        val clean = rawNewName.trim()
+        if (!isValidEntryName(clean)) return@withContext Pair(null, "Некорректное имя")
+        val src = File(path)
+        if (!src.exists()) return@withContext Pair(null, "Элемент не найден")
+        val parent = src.parentFile ?: return@withContext Pair(null, "Нет родительской папки")
+        val dst = File(parent, clean)
+        if (dst.absolutePath == src.absolutePath) return@withContext Pair(src, null)
+        if (dst.exists()) return@withContext Pair(null, "Уже существует: $clean")
+        if (src.renameTo(dst)) {
+            scanPaths(ctx, listOf(src.absolutePath, dst.absolutePath))
+            Pair(dst, null)
+        } else {
+            Pair(null, "Не удалось переименовать")
+        }
+    }
+
+    /**
+     * Pure deterministic preview builder for batch renaming selected files/folders.
+     * - TEMPLATE: uses [template] + zero-padded index (or replaces `{n}`), preserving file extension.
+     * - REPLACE: replaces [findText] with [replaceText] in the base name (preserving extension for files).
+     */
+    fun planBatchRename(
+        paths: List<String>,
+        mode: BatchRenameMode,
+        template: String,
+        findText: String = "",
+        replaceText: String = "",
+        startIndex: Int = 1
+    ): List<BatchRenamePreviewItem> {
+        val uniquePaths = paths.distinct()
+        val width = maxOf(2, (startIndex + uniquePaths.size - 1).toString().length)
+        return uniquePaths.mapIndexed { idx, p ->
+            val f = File(p)
+            val oldName = f.name
+            val isDir = f.isDirectory
+            val dot = if (isDir) -1 else oldName.lastIndexOf('.')
+            val hasExt = dot > 0 && dot < oldName.length - 1
+            val base = if (hasExt) oldName.substring(0, dot) else oldName
+            val ext = if (hasExt) oldName.substring(dot) else ""
+
+            val candidate = when (mode) {
+                BatchRenameMode.TEMPLATE -> {
+                    val t = template.trim()
+                    if (t.isEmpty()) {
+                        oldName
+                    } else {
+                        val num = (startIndex + idx).toString().padStart(width, '0')
+                        val newBase = if (t.contains("{n}")) {
+                            t.replace("{n}", num)
+                        } else if (t.endsWith("_") || t.endsWith("-") || t.endsWith(" ")) {
+                            "$t$num"
+                        } else {
+                            "${t}_$num"
+                        }
+                        "$newBase$ext"
+                    }
+                }
+                BatchRenameMode.REPLACE -> {
+                    if (findText.isEmpty()) {
+                        oldName
+                    } else {
+                        val replacedBase = base.replace(findText, replaceText).trim()
+                        if (replacedBase.isEmpty()) oldName else "$replacedBase$ext"
+                    }
+                }
+            }
+            val safeName = if (isValidEntryName(candidate)) candidate else oldName
+            BatchRenamePreviewItem(sourcePath = p, oldName = oldName, newName = safeName)
+        }
+    }
+
+    /**
+     * Collision-safe two-phase batch rename (supports cyclic/overlapping renames and never overwrites external files).
+     */
+    suspend fun batchRenameEntries(
+        ctx: Context?,
+        plan: List<BatchRenamePreviewItem>
+    ): FileOpResult = withContext(Dispatchers.IO) {
+        val activeItems = plan.filter { it.oldName != it.newName && File(it.sourcePath).exists() }
+        if (activeItems.isEmpty()) {
+            return@withContext FileOpResult(0, emptyList(), "Нет изменений для переименования")
+        }
+
+        val sourceSet = activeItems.map { File(it.sourcePath).absolutePath }.toSet()
+        val claimedTargets = mutableSetOf<String>()
+        val resolved = mutableListOf<Pair<File, File>>()
+
+        for (item in activeItems) {
+            val src = File(item.sourcePath)
+            val parent = src.parentFile ?: continue
+            var dst = File(parent, item.newName)
+            // Avoid overwriting any external file or colliding with an earlier target in the same batch
+            if ((dst.exists() && dst.absolutePath !in sourceSet) || dst.absolutePath in claimedTargets) {
+                val dot = if (src.isDirectory) -1 else item.newName.lastIndexOf('.')
+                val hasExt = dot > 0 && dot < item.newName.length - 1
+                val base = if (hasExt) item.newName.substring(0, dot) else item.newName
+                val ext = if (hasExt) item.newName.substring(dot) else ""
+                var n = 1
+                while (true) {
+                    val cand = File(parent, "$base ($n)$ext")
+                    if ((!cand.exists() || cand.absolutePath in sourceSet) && cand.absolutePath !in claimedTargets) {
+                        dst = cand
+                        break
+                    }
+                    n++
+                }
+            }
+            claimedTargets.add(dst.absolutePath)
+            resolved.add(src to dst)
+        }
+
+        // Phase 1: move sources to temporary sibling names so overlapping/swapped names never collide
+        val stamp = System.nanoTime().toString(16)
+        val staged = mutableListOf<Triple<File, File, File>>() // (origSrc, tempFile, finalDst)
+        val failed = mutableListOf<String>()
+        for ((idx, pair) in resolved.withIndex()) {
+            val (src, dst) = pair
+            val tmp = File(src.parentFile, ".sd_ren_${stamp}_$idx")
+            if (src.renameTo(tmp)) {
+                staged.add(Triple(src, tmp, dst))
+            } else {
+                failed.add(src.name)
+            }
+        }
+
+        // Phase 2: move temp files to their final target names (roll back individual failure to original name)
+        var ok = 0
+        val scan = mutableListOf<String>()
+        val changedSources = mutableSetOf<String>()
+        for ((origSrc, tmp, dst) in staged) {
+            if (tmp.renameTo(dst)) {
+                ok++
+                changedSources.add(origSrc.absolutePath)
+                scan.add(origSrc.absolutePath)
+                scan.add(dst.absolutePath)
+            } else {
+                tmp.renameTo(origSrc)
+                failed.add(origSrc.name)
+            }
+        }
+        scanPaths(ctx, scan)
+        val msg = when {
+            ok > 0 && failed.isEmpty() -> "Переименовано: $ok"
+            ok > 0 -> "Переименовано: $ok, ошибок: ${failed.size}"
+            else -> "Не удалось переименовать"
+        }
+        FileOpResult(ok, failed, msg, changedSources)
+    }
+
+    suspend fun copyOrMoveEntries(
+        ctx: Context?,
+        srcPaths: List<String>,
+        destDirPath: String,
+        cut: Boolean
+    ): FileOpResult = withContext(Dispatchers.IO) {
+        val destDir = File(destDirPath)
+        if (!destDir.isDirectory) {
+            return@withContext FileOpResult(0, srcPaths.map { File(it).name }, "Папка назначения недоступна")
+        }
+        val destCanonical = try { destDir.canonicalPath } catch (_: Exception) { destDir.absolutePath }
+        var ok = 0
+        val failed = mutableListOf<String>()
+        val scan = mutableListOf<String>()
+        val movedSources = mutableSetOf<String>()
+
+        for (srcPath in srcPaths.distinct()) {
+            val src = File(srcPath)
+            if (!src.exists()) {
+                failed.add(src.name)
+                continue
+            }
+            val srcCanonical = try { src.canonicalPath } catch (_: Exception) { src.absolutePath }
+            // Guard against copying/moving a folder into itself or a nested subfolder
+            if (src.isDirectory && (destCanonical == srcCanonical || destCanonical.startsWith(srcCanonical + File.separator))) {
+                failed.add(src.name)
+                continue
+            }
+            // Cutting into the exact same parent directory is a no-op
+            val srcParentCanonical = try { src.parentFile?.canonicalPath } catch (_: Exception) { src.parentFile?.absolutePath }
+            if (cut && srcParentCanonical == destCanonical) {
+                ok++
+                continue
+            }
+
+            val dst = uniqueTargetFile(destDir, src.name)
+            val success = if (cut) {
+                if (src.renameTo(dst)) {
+                    true
+                } else {
+                    val copied = copyRecursivelySafe(src, dst)
+                    if (copied) {
+                        src.deleteRecursively()
+                        true
+                    } else {
+                        dst.deleteRecursively()
+                        false
+                    }
+                }
+            } else {
+                copyRecursivelySafe(src, dst)
+            }
+
+            if (success) {
+                ok++
+                scan.add(dst.absolutePath)
+                if (cut) {
+                    scan.add(src.absolutePath)
+                    movedSources.add(src.absolutePath)
+                }
+            } else {
+                failed.add(src.name)
+            }
+        }
+        scanPaths(ctx, scan)
+        val verb = if (cut) "Перемещено" else "Скопировано"
+        val msg = when {
+            ok > 0 && failed.isEmpty() -> "$verb: $ok"
+            ok > 0 -> "$verb: $ok, ошибок: ${failed.size}"
+            else -> "Не удалось выполнить операцию"
+        }
+        FileOpResult(ok, failed, msg, movedSources)
+    }
+
+    suspend fun deleteEntries(ctx: Context?, paths: List<String>): FileOpResult = withContext(Dispatchers.IO) {
+        var ok = 0
+        val failed = mutableListOf<String>()
+        val deleted = mutableSetOf<String>()
+        for (p in paths.distinct()) {
+            val f = File(p)
+            if (!f.exists()) {
+                deleted.add(p)
+                continue
+            }
+            val removed = try {
+                if (f.isDirectory) f.deleteRecursively() else f.delete()
+            } catch (_: Exception) {
+                false
+            }
+            if (removed) {
+                ok++
+                deleted.add(p)
+            } else {
+                failed.add(f.name)
+            }
+        }
+        scanPaths(ctx, deleted)
+        val msg = when {
+            ok > 0 && failed.isEmpty() -> "Удалено: $ok"
+            ok > 0 -> "Удалено: $ok, не удалось: ${failed.size}"
+            else -> "Не удалось удалить"
+        }
+        FileOpResult(ok, failed, msg, deleted)
     }
 }

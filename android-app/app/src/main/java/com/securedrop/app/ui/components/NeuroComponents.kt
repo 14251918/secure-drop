@@ -22,9 +22,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -60,6 +61,7 @@ import com.securedrop.app.ui.theme.neuroColorsFor
 fun NeuroTopBar(
     connectedHost: String?,
     onScanQr: () -> Unit,
+    onOpenAbout: () -> Unit,
     onOpenTheme: () -> Unit
 ) {
     val nc = LocalNeuroColors.current
@@ -87,10 +89,10 @@ fun NeuroTopBar(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Shield,
+                    imageVector = Icons.Rounded.SwapHoriz,
                     contentDescription = null,
                     tint = nc.accent,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(22.dp)
                 )
             }
 
@@ -108,7 +110,7 @@ fun NeuroTopBar(
                                 .background(nc.success)
                         )
                         Text(
-                            text = connectedHost,
+                            text = "Подключено к ПК",
                             color = nc.success,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
@@ -116,24 +118,23 @@ fun NeuroTopBar(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                } else {
-                    Text(
-                        text = "ML-KEM-768 + X25519",
-                        color = nc.textMuted,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
                 }
             }
 
-            // ALWAYS-VISIBLE QR button (never hidden during transfers, never crushed by long host text)
+            // ALWAYS-VISIBLE QR button
             NeuroHeaderActionButton(
                 icon = Icons.Rounded.QrCodeScanner,
                 label = "QR",
                 active = connectedHost == null,
                 contentDesc = "Сканировать QR-код",
                 onClick = onScanQr
+            )
+
+            // About / Security info dialog trigger
+            NeuroHeaderIconButton(
+                icon = Icons.Rounded.Info,
+                contentDesc = "О приложении",
+                onClick = onOpenAbout
             )
 
             // Theme selector button
@@ -387,6 +388,91 @@ fun ThemeSelectorDialog(
                                 tint = nc.accent,
                                 modifier = Modifier.size(18.dp)
                             )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            OutlinedButton(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, nc.border)
+            ) {
+                Text("Закрыть", color = nc.text)
+            }
+        }
+    )
+}
+
+/** About & security details dialog (keeps encryption specs off the main screen). */
+@Composable
+fun AboutAppDialog(
+    versionName: String,
+    connectedHost: String?,
+    onDismiss: () -> Unit
+) {
+    val nc = LocalNeuroColors.current
+    val rows = buildList {
+        add("Обмен ключами" to "ML-KEM-768 + X25519 + PSK")
+        add("Канал" to "TLS 1.3 · пиннинг сертификата")
+        add("QR-код" to "Одноразовый, стирается после входа")
+        add("Проверка файлов" to "AES-256-GCM · SHA-256 (512 КБ)")
+        add("Приватность" to "Ключи в ОЗУ · очистка EXIF/GPS/C2PA")
+        if (connectedHost != null) {
+            add("Сессия" to connectedHost)
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = nc.surface,
+        titleContentColor = nc.text,
+        textContentColor = nc.textSecondary,
+        shape = RoundedCornerShape(20.dp),
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Secure Drop", fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = nc.accentTint,
+                    border = BorderStroke(1.dp, nc.accentBorder)
+                ) {
+                    Text(
+                        text = "v$versionName",
+                        color = nc.accentSoft,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Прямой обмен файлами и буфером обмена по локальному Wi-Fi без облака и аккаунтов.",
+                    color = nc.textMuted,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = nc.raised,
+                    border = BorderStroke(1.dp, nc.border),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rows.forEach { (k, v) ->
+                            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(text = k, color = nc.textMuted, fontSize = 11.sp)
+                                Text(text = v, color = nc.text, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            }
                         }
                     }
                 }

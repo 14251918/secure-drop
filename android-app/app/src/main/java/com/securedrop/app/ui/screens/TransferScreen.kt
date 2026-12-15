@@ -1,9 +1,17 @@
 package com.securedrop.app.ui.screens
 
+import android.content.ClipData
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.content.MediaType
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.content.consume
+import androidx.compose.foundation.content.contentReceiver
+import androidx.compose.foundation.content.hasMediaType
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +28,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
@@ -31,9 +43,12 @@ import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Image
@@ -46,8 +61,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -56,13 +69,22 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -70,9 +92,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import android.graphics.Bitmap
 import com.securedrop.app.explorer.FileExplorerRepo
+import com.securedrop.app.explorer.StorageShortcut
 import com.securedrop.app.net.ConfirmedFile
 import com.securedrop.app.net.DownloadState
 import com.securedrop.app.net.ItemStatus
+import com.securedrop.app.net.PastePreview
 import com.securedrop.app.net.ReceivedFile
 import com.securedrop.app.net.SelectedFile
 import com.securedrop.app.net.UploadState
@@ -84,6 +108,7 @@ import com.securedrop.app.ui.components.NeuroBanner
 import com.securedrop.app.ui.components.NeuroProgressBar
 import com.securedrop.app.ui.theme.LocalNeuroColors
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TransferScreen(
     connectedHost: String?,
@@ -97,8 +122,14 @@ fun TransferScreen(
     onDismissBanner: () -> Unit,
     onScanQr: () -> Unit,
     onOpenExplorer: () -> Unit,
+    shortcuts: List<StorageShortcut>,
+    onOpenExplorerDir: (String) -> Unit,
     onPickSystemFiles: () -> Unit,
     onPickSystemFolder: () -> Unit,
+    onPasteFromClipboard: () -> Unit,
+    onPasteClipData: (ClipData) -> Unit,
+    pastePreview: PastePreview?,
+    onDismissPastePreview: () -> Unit,
     onRemoveQueued: (String) -> Unit,
     onClearQueue: () -> Unit,
     onStartUpload: () -> Unit,
@@ -109,15 +140,21 @@ fun TransferScreen(
     onDismissConfirmedList: () -> Unit,
     onOpenReceivedFile: (ReceivedFile) -> Unit,
     onCopyReceivedText: (ReceivedFile) -> Unit,
+    onCopyReceivedFile: (ReceivedFile) -> Unit,
     onDismissReceivedList: () -> Unit,
     onOpenReceivedFolder: () -> Unit
 ) {
     val nc = LocalNeuroColors.current
-    var showTextBox by remember { mutableStateOf(textDraft.isNotBlank()) }
-    LaunchedEffect(textDraft) {
-        if (textDraft.isNotBlank()) showTextBox = true
-    }
     var pendingDeleteTargets by remember { mutableStateOf<List<ConfirmedFile>?>(null) }
+    var showConfirmedList by remember { mutableStateOf(false) }
+    var showAllReceived by remember { mutableStateOf(false) }
+
+    LaunchedEffect(uploadState.confirmedFiles.size) {
+        if (uploadState.confirmedFiles.isEmpty()) showConfirmedList = false
+    }
+    LaunchedEffect(downloadState.receivedFiles.size) {
+        if (downloadState.receivedFiles.size <= 3) showAllReceived = false
+    }
 
     pendingDeleteTargets?.let { targets ->
         val totalSz = targets.sumOf { it.size }
@@ -154,21 +191,21 @@ fun TransferScreen(
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp),
-                modifier = Modifier.padding(horizontal = 8.dp)
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(84.dp)
-                        .clip(RoundedCornerShape(22.dp))
+                        .size(76.dp)
+                        .clip(RoundedCornerShape(20.dp))
                         .background(nc.accentTint)
-                        .border(1.5.dp, nc.accentBorder, RoundedCornerShape(22.dp)),
+                        .border(1.5.dp, nc.accentBorder, RoundedCornerShape(20.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Shield,
                         contentDescription = null,
                         tint = nc.accent,
-                        modifier = Modifier.size(42.dp)
+                        modifier = Modifier.size(38.dp)
                     )
                 }
 
@@ -181,29 +218,12 @@ fun TransferScreen(
                 )
 
                 Text(
-                    text = "Запустите Secure Drop на ПК и наведите камеру на QR-код. " +
-                        "Файлы передаются напрямую по Wi-Fi с шифрованием.",
+                    text = "Отсканируйте QR в Secure Drop на ПК, чтобы передавать файлы, фото и текст напрямую.",
                     color = nc.textMuted,
                     fontSize = 14.sp,
                     lineHeight = 20.sp,
                     textAlign = TextAlign.Center
                 )
-
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = nc.surface,
-                    border = BorderStroke(1.dp, nc.border),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        SecurityRow("Защита", "ML-KEM-768 + X25519 · TLS 1.3")
-                        SecurityRow("Одноразовый QR", "Ключ стирается после подключения")
-                        SecurityRow("Проверка файлов", "SHA-256 по блокам 512 КБ")
-                    }
-                }
             }
 
             Column(
@@ -244,11 +264,19 @@ fun TransferScreen(
                         if (queuedFiles.isNotEmpty())
                             "Проводник (в очереди: ${queuedFiles.size})"
                         else
-                            "Выбрать файлы в проводнике",
+                            "Открыть проводник",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (shortcuts.isNotEmpty()) {
+                    QuickFoldersStrip(
+                        shortcuts = shortcuts,
+                        onOpenDir = onOpenExplorerDir,
+                        modifier = Modifier.padding(top = 4.dp)
                     )
                 }
             }
@@ -257,7 +285,18 @@ fun TransferScreen(
     }
 
     // Main Connected / Transferring Workspace
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown && ev.isCtrlPressed && ev.key == Key.V && !busy) {
+                    onPasteFromClipboard()
+                    true
+                } else {
+                    false
+                }
+            }
+    ) {
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
@@ -271,7 +310,7 @@ fun TransferScreen(
                 }
             }
 
-            // Quick Actions Grid (Explorer / System Pick / Receive from PC)
+            // Essential Quick Actions: Explorer + Receive from PC
             item(key = "actions") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
@@ -281,7 +320,7 @@ fun TransferScreen(
                         ActionTile(
                             icon = Icons.Rounded.FolderOpen,
                             title = "Проводник",
-                            subtitle = "Фото, видео, папки",
+                            subtitle = "Последняя папка",
                             highlighted = true,
                             enabled = !busy,
                             onClick = onOpenExplorer,
@@ -290,59 +329,249 @@ fun TransferScreen(
                         ActionTile(
                             icon = Icons.Rounded.Download,
                             title = if (downloadState.running) "Отменить" else "Забрать с ПК",
-                            subtitle = if (downloadState.running) "Идет прием..." else "Папка «отдать»",
+                            subtitle = if (downloadState.running) "Идет прием..." else "Из «отдать»",
                             danger = downloadState.running,
                             enabled = !uploadState.running && connectedHost != null,
                             onClick = if (downloadState.running) onCancelDownload else onStartDownload,
                             modifier = Modifier.weight(1f)
                         )
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        SmallSecondaryAction(
-                            icon = Icons.AutoMirrored.Rounded.InsertDriveFile,
-                            label = "Системные файлы",
-                            enabled = !busy,
-                            onClick = onPickSystemFiles,
-                            modifier = Modifier.weight(1f)
-                        )
-                        SmallSecondaryAction(
-                            icon = Icons.AutoMirrored.Rounded.NoteAdd,
-                            label = if (showTextBox) "Скрыть текст" else "Текст",
-                            enabled = !busy,
-                            onClick = { showTextBox = !showTextBox },
-                            modifier = Modifier.weight(1f)
+                    if (!busy && shortcuts.isNotEmpty()) {
+                        QuickFoldersStrip(
+                            shortcuts = shortcuts,
+                            onOpenDir = onOpenExplorerDir
                         )
                     }
                 }
             }
 
-            if (showTextBox && !busy) {
+            // Always-ready inline input field + 1-tap "Вставить" button (pastes latest clipboard item)
+            if (!busy) {
                 item(key = "textbox") {
-                    OutlinedTextField(
-                        value = textDraft,
-                        onValueChange = onTextDraftChange,
-                        placeholder = { Text("Введите текст или ссылку для ПК...", color = nc.textHint) },
-                        minLines = 3,
-                        maxLines = 6,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = nc.accent,
-                            unfocusedBorderColor = nc.border,
-                            focusedContainerColor = nc.surface,
-                            unfocusedContainerColor = nc.surface,
-                            focusedTextColor = nc.text,
-                            unfocusedTextColor = nc.text
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    val tfState = rememberTextFieldState(initialText = textDraft)
+                    LaunchedEffect(textDraft) {
+                        if (tfState.text.toString() != textDraft) {
+                            tfState.setTextAndPlaceCursorAtEnd(textDraft)
+                        }
+                    }
+                    LaunchedEffect(tfState) {
+                        snapshotFlow { tfState.text.toString() }.collect { current ->
+                            if (current != textDraft) onTextDraftChange(current)
+                        }
+                    }
+                    val richReceiver = remember(onPasteClipData) {
+                        ReceiveContentListener { transferableContent ->
+                            if (transferableContent.hasMediaType(MediaType.Image) ||
+                                transferableContent.clipEntry.clipData.let { cd ->
+                                    (0 until cd.itemCount).any { cd.getItemAt(it).uri != null }
+                                }
+                            ) {
+                                onPasteClipData(transferableContent.clipEntry.clipData)
+                                transferableContent.consume { it.uri != null }
+                            } else {
+                                transferableContent
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = nc.surface,
+                            border = BorderStroke(1.dp, nc.border),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 11.dp)
+                            ) {
+                                if (tfState.text.isEmpty()) {
+                                    Text(
+                                        text = "Текст или вставка...",
+                                        color = nc.textHint,
+                                        fontSize = 14.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                BasicTextField(
+                                    state = tfState,
+                                    textStyle = TextStyle(color = nc.text, fontSize = 14.sp, lineHeight = 20.sp),
+                                    cursorBrush = SolidColor(nc.accent),
+                                    lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 4),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .contentReceiver(richReceiver)
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = onPasteFromClipboard,
+                            shape = RoundedCornerShape(12.dp),
+                            color = nc.raised,
+                            border = BorderStroke(1.dp, nc.border),
+                            modifier = Modifier.height(44.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentPaste,
+                                    contentDescription = "Вставить из буфера",
+                                    tint = nc.accentSoft,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Text(
+                                    text = "Вставить",
+                                    color = nc.text,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
-            // Active Download Card
-            if (downloadState.running || downloadState.message.isNotEmpty()) {
+            // Compact Queue Summary when files are staged for upload
+            if (!busy && queuedFiles.isNotEmpty()) {
+                item(key = "queue_summary") {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = nc.surface,
+                        border = BorderStroke(1.dp, nc.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "К отправке: ${queuedFiles.size} ф. · ${formatBytes(queuedFiles.sumOf { it.size })}",
+                                color = nc.text,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Surface(
+                                onClick = onClearQueue,
+                                shape = RoundedCornerShape(8.dp),
+                                color = nc.raised,
+                                border = BorderStroke(1.dp, nc.border)
+                            ) {
+                                Text(
+                                    text = "Очистить",
+                                    color = nc.textMuted,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Paste Preview Card (shows image thumbnail and/or file count + exact pasted path)
+            if (pastePreview != null && !busy) {
+                item(key = "paste_preview") {
+                    var pThumb by remember(pastePreview.thumbPath) { mutableStateOf<Bitmap?>(null) }
+                    LaunchedEffect(pastePreview.thumbPath) {
+                        val tp = pastePreview.thumbPath
+                        if (tp != null) {
+                            pThumb = FileExplorerRepo.loadThumbnail(
+                                com.securedrop.app.net.ExplorerEntry(
+                                    path = tp,
+                                    name = tp.substringAfterLast('/'),
+                                    isDir = false,
+                                    size = 0L,
+                                    lastModified = 0L,
+                                    extension = tp.substringAfterLast('.', "").lowercase()
+                                ),
+                                128
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = nc.surface,
+                        border = BorderStroke(1.dp, nc.accentBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(nc.raised),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (pThumb != null) {
+                                    Image(
+                                        bitmap = pThumb!!.asImageBitmap(),
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.FolderOpen,
+                                        contentDescription = null,
+                                        tint = nc.accent,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                val meta = if (pastePreview.strippedImages > 0) " · без метаданных" else ""
+                                Text(
+                                    text = "Вставлено: ${pastePreview.fileCount} ф. · ${formatBytes(pastePreview.totalBytes)}$meta",
+                                    color = nc.text,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (!pastePreview.pathLabel.isNullOrBlank()) {
+                                    Text(
+                                        text = pastePreview.pathLabel,
+                                        color = nc.textMuted,
+                                        fontSize = 11.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = onDismissPastePreview,
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "Скрыть предпросмотр",
+                                    tint = nc.textMuted,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Active Download Card (hidden once finished if received_panel already displays the files)
+            if (downloadState.running || (downloadState.message.isNotEmpty() && downloadState.receivedFiles.isEmpty())) {
                 item(key = "rx_card") {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -427,19 +656,13 @@ fun TransferScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Новые с ПК: ${downloadState.receivedFiles.size} ф.",
-                                        color = nc.text,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 14.sp
-                                    )
-                                    Text(
-                                        text = "Нажмите на файл, чтобы открыть или установить",
-                                        color = nc.textMuted,
-                                        fontSize = 11.sp
-                                    )
-                                }
+                                Text(
+                                    text = "Получено с ПК: ${downloadState.receivedFiles.size} ф.",
+                                    color = nc.text,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
                                 OutlinedButton(
                                     onClick = onOpenReceivedFolder,
                                     shape = RoundedCornerShape(8.dp),
@@ -464,7 +687,8 @@ fun TransferScreen(
                             }
 
                             val ctx = LocalContext.current
-                            downloadState.receivedFiles.take(8).forEach { rf ->
+                            val visibleReceived = if (showAllReceived) downloadState.receivedFiles.take(12) else downloadState.receivedFiles.take(3)
+                            visibleReceived.forEach { rf ->
                                 var apkIcon by remember(rf.id, rf.filePath) { mutableStateOf<Bitmap?>(null) }
                                 LaunchedEffect(rf.id, rf.filePath) {
                                     if (rf.isApk && rf.filePath != null) {
@@ -555,6 +779,24 @@ fun TransferScreen(
                                             }
                                         }
                                     } else {
+                                        if (!rf.isApk) {
+                                            Surface(
+                                                onClick = { onCopyReceivedFile(rf) },
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = nc.accentTint,
+                                                border = BorderStroke(1.dp, nc.accentBorder),
+                                                modifier = Modifier.size(30.dp)
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.ContentCopy,
+                                                        contentDescription = "Скопировать в буфер",
+                                                        tint = nc.accentSoft,
+                                                        modifier = Modifier.size(15.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
                                         Surface(
                                             onClick = { onOpenReceivedFile(rf) },
                                             shape = RoundedCornerShape(8.dp),
@@ -583,20 +825,41 @@ fun TransferScreen(
                                     }
                                 }
                             }
-                            if (downloadState.receivedFiles.size > 8) {
-                                Text(
-                                    text = "И еще ${downloadState.receivedFiles.size - 8} ф. - остальные в папке «Принятые»",
-                                    color = nc.textMuted,
-                                    fontSize = 11.sp
-                                )
+                            if (downloadState.receivedFiles.size > 3) {
+                                Surface(
+                                    onClick = { showAllReceived = !showAllReceived },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = nc.raised,
+                                    border = BorderStroke(1.dp, nc.border),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
+                                    ) {
+                                        Text(
+                                            text = if (showAllReceived) "Свернуть" else "Показать еще ${downloadState.receivedFiles.size - 3}",
+                                            color = nc.textSecondary,
+                                            fontSize = 12.sp
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Icon(
+                                            imageVector = if (showAllReceived) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                            contentDescription = null,
+                                            tint = nc.textMuted,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Active Upload Progress Card
-            if (uploadState.running || (uploadState.message.isNotEmpty() && uploadState.items.isNotEmpty())) {
+            // Active Upload Progress Card (hidden once finished if confirmed_panel already displays the result)
+            if (uploadState.running || (uploadState.message.isNotEmpty() && uploadState.items.isNotEmpty() && uploadState.confirmedFiles.isEmpty())) {
                 item(key = "tx_card") {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -684,13 +947,13 @@ fun TransferScreen(
                                     )
                                     Column {
                                         Text(
-                                            text = "Подтверждено на ПК: ${uploadState.confirmedFiles.size} ф.",
+                                            text = "Отправлено на ПК: ${uploadState.confirmedFiles.size} ф.",
                                             color = nc.text,
                                             fontWeight = FontWeight.SemiBold,
                                             fontSize = 14.sp
                                         )
                                         Text(
-                                            text = "Сохранено и проверено на ПК · ${formatBytes(confirmedTotalSize)}",
+                                            text = "Проверено на ПК · ${formatBytes(confirmedTotalSize)}",
                                             color = nc.textMuted,
                                             fontSize = 12.sp
                                         )
@@ -698,13 +961,13 @@ fun TransferScreen(
                                 }
                                 IconButton(
                                     onClick = onDismissConfirmedList,
-                                    modifier = Modifier.size(32.dp)
+                                    modifier = Modifier.size(30.dp)
                                 ) {
                                     Icon(
                                         Icons.Rounded.Close,
                                         contentDescription = "Скрыть список",
                                         tint = nc.textMuted,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(17.dp)
                                     )
                                 }
                             }
@@ -719,12 +982,12 @@ fun TransferScreen(
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(44.dp)
+                                    .height(42.dp)
                             ) {
-                                Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(19.dp))
+                                Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = "Удалить отправленные с телефона (${formatBytes(confirmedTotalSize)})",
+                                    text = "Удалить с телефона (${formatBytes(confirmedTotalSize)})",
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
@@ -732,60 +995,89 @@ fun TransferScreen(
                                 )
                             }
 
-                            // Individual confirmed files (up to 6 shown inline with single-file delete button)
-                            val previewList = uploadState.confirmedFiles.take(6)
-                            previewList.forEach { cf ->
+                            // Collapsed by default so post-transfer UI stays calm and uncluttered
+                            Surface(
+                                onClick = { showConfirmedList = !showConfirmedList },
+                                shape = RoundedCornerShape(8.dp),
+                                color = nc.raised,
+                                border = BorderStroke(1.dp, nc.border),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(nc.raised)
-                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.Center
                                 ) {
-                                    Icon(
-                                        fileIconForName(cf.name),
-                                        contentDescription = null,
-                                        tint = nc.success,
-                                        modifier = Modifier.size(18.dp)
+                                    Text(
+                                        text = if (showConfirmedList) "Скрыть список файлов" else "Список файлов (${uploadState.confirmedFiles.size})",
+                                        color = nc.textSecondary,
+                                        fontSize = 12.sp
                                     )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = cf.name.substringAfterLast('/'),
-                                            color = nc.text,
-                                            fontSize = 13.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = formatBytes(cf.size),
-                                            color = nc.textMuted,
-                                            fontSize = 11.sp
-                                        )
-                                    }
-                                    Surface(
-                                        onClick = { pendingDeleteTargets = listOf(cf) },
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = nc.errorTint,
-                                        border = BorderStroke(1.dp, nc.errorBorder)
-                                    ) {
-                                        Text(
-                                            text = "Удалить",
-                                            color = nc.error,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                                        )
-                                    }
+                                    Spacer(Modifier.width(4.dp))
+                                    Icon(
+                                        imageVector = if (showConfirmedList) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = null,
+                                        tint = nc.textMuted,
+                                        modifier = Modifier.size(16.dp)
+                                    )
                                 }
                             }
-                            if (uploadState.confirmedFiles.size > 6) {
-                                Text(
-                                    text = "И еще ${uploadState.confirmedFiles.size - 6} проверенных файлов",
-                                    color = nc.textMuted,
-                                    fontSize = 12.sp
-                                )
+
+                            if (showConfirmedList) {
+                                val previewList = uploadState.confirmedFiles.take(8)
+                                previewList.forEach { cf ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(nc.raised)
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            fileIconForName(cf.name),
+                                            contentDescription = null,
+                                            tint = nc.success,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = cf.name.substringAfterLast('/'),
+                                                color = nc.text,
+                                                fontSize = 13.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = formatBytes(cf.size),
+                                                color = nc.textMuted,
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                        Surface(
+                                            onClick = { pendingDeleteTargets = listOf(cf) },
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = nc.errorTint,
+                                            border = BorderStroke(1.dp, nc.errorBorder)
+                                        ) {
+                                            Text(
+                                                text = "Удалить",
+                                                color = nc.error,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                if (uploadState.confirmedFiles.size > 8) {
+                                    Text(
+                                        text = "И еще ${uploadState.confirmedFiles.size - 8} проверенных файлов",
+                                        color = nc.textMuted,
+                                        fontSize = 12.sp
+                                    )
+                                }
                             }
                         }
                     }
@@ -846,85 +1138,6 @@ fun TransferScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 NeuroProgressBar(progress = item.progress, color = tint, heightDp = 5)
-                            }
-                        }
-                    }
-                }
-            } else if (queuedFiles.isNotEmpty()) {
-                // Queued Files Ready to Send
-                item(key = "queue_hdr") {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Очередь отправки: ${queuedFiles.size} · ${formatBytes(queuedFiles.sumOf { it.size })}",
-                            color = nc.textSecondary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        OutlinedButton(
-                            onClick = onClearQueue,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, nc.border),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) {
-                            Text("Очистить", color = nc.textMuted, fontSize = 12.sp)
-                        }
-                    }
-                }
-                items(queuedFiles, key = { "q_${it.id}" }) { f ->
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = nc.surface,
-                        border = BorderStroke(1.dp, nc.border),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(nc.raised),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    fileIconForName(f.name),
-                                    contentDescription = null,
-                                    tint = nc.accent,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = f.name,
-                                    color = nc.text,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = formatBytes(f.size),
-                                    color = nc.textMuted,
-                                    fontSize = 11.sp
-                                )
-                            }
-                            IconButton(
-                                onClick = { onRemoveQueued(f.id) },
-                                modifier = Modifier.size(34.dp)
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Close,
-                                    contentDescription = "Убрать из очереди",
-                                    tint = nc.textMuted,
-                                    modifier = Modifier.size(17.dp)
-                                )
                             }
                         }
                     }
@@ -997,31 +1210,6 @@ fun TransferScreen(
 }
 
 @Composable
-private fun SecurityRow(label: String, value: String) {
-    val nc = LocalNeuroColors.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.Top
-    ) {
-        Text(
-            text = label,
-            color = nc.textMuted,
-            fontSize = 12.sp,
-            modifier = Modifier.weight(0.42f)
-        )
-        Text(
-            text = value,
-            color = nc.text,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            textAlign = TextAlign.End,
-            modifier = Modifier.weight(0.58f)
-        )
-    }
-}
-
-@Composable
 private fun ActionTile(
     icon: ImageVector,
     title: String,
@@ -1080,30 +1268,33 @@ private fun ActionTile(
 }
 
 @Composable
-private fun SmallSecondaryAction(
-    icon: ImageVector,
-    label: String,
-    enabled: Boolean,
-    onClick: () -> Unit,
+private fun QuickFoldersStrip(
+    shortcuts: List<StorageShortcut>,
+    onOpenDir: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val nc = LocalNeuroColors.current
-    Surface(
-        onClick = onClick,
-        enabled = enabled,
-        shape = RoundedCornerShape(10.dp),
-        color = nc.raised,
-        border = BorderStroke(1.dp, nc.border),
-        modifier = modifier.height(40.dp)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
-        ) {
-            Icon(icon, contentDescription = null, tint = if (enabled) nc.textSecondary else nc.textHint, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(label, color = if (enabled) nc.text else nc.textHint, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        shortcuts.forEach { sc ->
+            Surface(
+                onClick = { onOpenDir(sc.path) },
+                shape = RoundedCornerShape(9.dp),
+                color = nc.raised,
+                border = BorderStroke(1.dp, nc.border)
+            ) {
+                Text(
+                    text = sc.label,
+                    color = nc.textSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                )
+            }
         }
     }
 }

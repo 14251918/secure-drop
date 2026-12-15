@@ -187,6 +187,44 @@ def run_all() -> None:
             st_bad, _ = _post(port, "/k1", bad_k1)
             assert st_bad == 403
 
+            # 5. Verify clipboard image metadata stripping (PNG, JPEG, WebP) and DIB -> PNG
+            import struct
+            import sd_clipboard
+
+            ihdr = sd_clipboard._png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            dirty_png = (
+                b"\x89PNG\r\n\x1a\n"
+                + ihdr
+                + sd_clipboard._png_chunk(b"tEXt", b"Author\x00HiddenUser")
+                + sd_clipboard._png_chunk(b"eXIf", b"GPS=55.75")
+                + sd_clipboard._png_chunk(b"IDAT", b"\x78\x9c\x63\x00\x01\x00\x00\x05\x00\x01")
+                + sd_clipboard._png_chunk(b"IEND", b"")
+            )
+            clean_png = sd_clipboard.strip_png_metadata(dirty_png)
+            assert b"HiddenUser" not in clean_png and b"GPS=55.75" not in clean_png
+            assert b"IHDR" in clean_png and b"IDAT" in clean_png and b"IEND" in clean_png
+
+            dirty_jpg = (
+                b"\xff\xd8"
+                + b"\xff\xe0" + struct.pack(">H", 6) + b"JFIF"
+                + b"\xff\xe1" + struct.pack(">H", 12) + b"ExifSecret"
+                + b"\xff\xfe" + struct.pack(">H", 9) + b"Comment"
+                + b"\xff\xda\x00\x04\x11\x22BODY\xff\xd9"
+            )
+            clean_jpg = sd_clipboard.strip_jpeg_metadata(dirty_jpg)
+            assert b"ExifSecret" not in clean_jpg and b"Comment" not in clean_jpg
+            assert b"JFIF" in clean_jpg and b"BODY\xff\xd9" in clean_jpg
+
+            vp8x = b"VP8X" + struct.pack("<I", 10) + bytes([0x2C]) + bytes(9)
+            w_body = vp8x + b"VP8 " + struct.pack("<I", 4) + b"DATA" + b"EXIF" + struct.pack("<I", 6) + b"GPSDAT"
+            dirty_webp = b"RIFF" + struct.pack("<I", 4 + len(w_body)) + b"WEBP" + w_body
+            clean_webp = sd_clipboard.strip_webp_metadata(dirty_webp)
+            assert b"GPSDAT" not in clean_webp and b"DATA" in clean_webp and clean_webp[20] == 0
+
+            dib_hdr = struct.pack("<IiiHHIIiiII", 40, 2, -2, 1, 32, 0, 16, 0, 0, 0, 0)
+            png_from_dib, ext_dib = sd_clipboard.dib_to_png_or_bmp(dib_hdr + bytes([10, 20, 30, 0] * 4))
+            assert ext_dib == ".png" and png_from_dib.startswith(b"\x89PNG\r\n\x1a\n")
+
             print("ALL PYTHON PROTOCOL V2 TESTS PASSED!")
         finally:
             ctrl.stop()

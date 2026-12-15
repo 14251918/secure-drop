@@ -59,7 +59,17 @@ data class ReceivedFile(
         get() = name.substringAfterLast('.', "").equals("apk", ignoreCase = true)
     val isTextFile: Boolean
         get() = name.substringAfterLast('.', "").equals("txt", ignoreCase = true) && size in 1..(128 * 1024)
+    val isImage: Boolean
+        get() = name.substringAfterLast('.', "").lowercase() in ExplorerEntry.IMAGE_EXTS
 }
+
+data class PastePreview(
+    val fileCount: Int,
+    val totalBytes: Long,
+    val pathLabel: String? = null,
+    val thumbPath: String? = null,
+    val strippedImages: Int = 0
+)
 
 /**
  * Process-scoped UI draft state so selected files, text draft, and active tab
@@ -77,6 +87,9 @@ object DraftStore {
 
     private val _shareNotice = MutableStateFlow<String?>(null)
     val shareNotice: StateFlow<String?> = _shareNotice.asStateFlow()
+
+    private val _pastePreview = MutableStateFlow<PastePreview?>(null)
+    val pastePreview: StateFlow<PastePreview?> = _pastePreview.asStateFlow()
 
     fun addFiles(files: List<SelectedFile>): Int {
         if (files.isEmpty()) return 0
@@ -109,6 +122,11 @@ object DraftStore {
 
     fun clearQueue() {
         _queuedFiles.value = emptyList()
+        _pastePreview.value = null
+    }
+
+    fun setPastePreview(preview: PastePreview?) {
+        _pastePreview.value = preview
     }
 
     fun setTextDraft(value: String) {
