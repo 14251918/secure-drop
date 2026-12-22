@@ -135,4 +135,65 @@ class FileExplorerOpsTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun resolveClipMime_prefersImageFromClipDescriptionWhenResolverReturnsNull() {
+        assertEquals(
+            "image/png",
+            FileExplorerRepo.resolveClipMime(null, listOf("text/plain", "image/png"))
+        )
+        assertEquals(
+            "image/webp",
+            FileExplorerRepo.resolveClipMime("*/*", listOf("image/webp", "text/plain"))
+        )
+        assertEquals(
+            "image/jpeg",
+            FileExplorerRepo.resolveClipMime("image/jpeg", listOf("text/plain"))
+        )
+    }
+
+    @Test
+    fun findNewestScreenshotInDirs_picksScreenshotNewerThanClipboardTextOnly() {
+        val dir = Files.createTempDirectory("sd_shots_test").toFile()
+        try {
+            val now = 1_766_000_000_000L
+            val olderClipTs = now - 60_000L
+            val newerClipTs = now - 2_000L
+
+            // Ignored: hidden pending file & empty file
+            File(dir, ".pending-1-Screenshot.png").apply {
+                writeBytes(byteArrayOf(1, 2, 3))
+                setLastModified(now - 1_000L)
+            }
+            File(dir, "empty.png").apply {
+                writeBytes(ByteArray(0))
+                setLastModified(now - 1_000L)
+            }
+
+            val shot1 = File(dir, "Screenshot_old.png").apply {
+                writeBytes(byteArrayOf(1, 2, 3, 4))
+                setLastModified(now - 120_000L)
+            }
+            val shot2 = File(dir, "Screenshot_latest.png").apply {
+                writeBytes(byteArrayOf(1, 2, 3, 4))
+                setLastModified(now - 10_000L)
+            }
+
+            // 1. Screenshot taken AFTER clipboard text -> picks latest screenshot
+            val picked = FileExplorerRepo.findNewestScreenshotInDirs(listOf(dir), afterMs = olderClipTs, nowMs = now)
+            assertEquals(shot2.absolutePath, picked?.absolutePath)
+
+            // 2. Text copied AFTER screenshot -> returns null so text wins
+            val afterNewerText = FileExplorerRepo.findNewestScreenshotInDirs(listOf(dir), afterMs = newerClipTs, nowMs = now)
+            assertNull(afterNewerText)
+
+            // 3. Stale screenshot older than 15-min freshness window -> returns null
+            shot1.setLastModified(now - 30 * 60_000L)
+            shot2.setLastModified(now - 20 * 60_000L)
+            val stale = FileExplorerRepo.findNewestScreenshotInDirs(listOf(dir), afterMs = now - 40 * 60_000L, nowMs = now)
+            assertNull(stale)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

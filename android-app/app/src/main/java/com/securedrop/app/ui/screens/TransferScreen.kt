@@ -9,7 +9,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.content.MediaType
 import androidx.compose.foundation.content.ReceiveContentListener
-import androidx.compose.foundation.content.consume
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.content.hasMediaType
 import androidx.compose.foundation.layout.Arrangement
@@ -52,8 +51,11 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material3.Button
@@ -73,6 +75,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -95,8 +98,10 @@ import com.securedrop.app.explorer.FileExplorerRepo
 import com.securedrop.app.explorer.StorageShortcut
 import com.securedrop.app.net.ConfirmedFile
 import com.securedrop.app.net.DownloadState
+import com.securedrop.app.net.HostState
 import com.securedrop.app.net.ItemStatus
 import com.securedrop.app.net.PastePreview
+import com.securedrop.app.net.PhoneHostServer
 import com.securedrop.app.net.ReceivedFile
 import com.securedrop.app.net.SelectedFile
 import com.securedrop.app.net.UploadState
@@ -112,8 +117,10 @@ import com.securedrop.app.ui.theme.LocalNeuroColors
 @Composable
 fun TransferScreen(
     connectedHost: String?,
+    hostState: HostState,
     queuedFiles: List<SelectedFile>,
     textDraft: String,
+    textSyncSeq: Int,
     onTextDraftChange: (String) -> Unit,
     uploadState: UploadState,
     downloadState: DownloadState,
@@ -121,6 +128,11 @@ fun TransferScreen(
     bannerTone: BannerTone,
     onDismissBanner: () -> Unit,
     onScanQr: () -> Unit,
+    onStartHostMode: () -> Unit,
+    onStopHostMode: () -> Unit,
+    onRotateHostQr: () -> Unit,
+    onSelectHostIp: (String) -> Unit,
+    onDismissHostReceivedList: () -> Unit,
     onOpenExplorer: () -> Unit,
     shortcuts: List<StorageShortcut>,
     onOpenExplorerDir: (String) -> Unit,
@@ -149,11 +161,13 @@ fun TransferScreen(
     var showConfirmedList by remember { mutableStateOf(false) }
     var showAllReceived by remember { mutableStateOf(false) }
 
+    val displayedReceived = if (hostState.running) hostState.receivedFiles else downloadState.receivedFiles
+
     LaunchedEffect(uploadState.confirmedFiles.size) {
         if (uploadState.confirmedFiles.isEmpty()) showConfirmedList = false
     }
-    LaunchedEffect(downloadState.receivedFiles.size) {
-        if (downloadState.receivedFiles.size <= 3) showAllReceived = false
+    LaunchedEffect(displayedReceived.size) {
+        if (displayedReceived.size <= 3) showAllReceived = false
     }
 
     pendingDeleteTargets?.let { targets ->
@@ -172,8 +186,8 @@ fun TransferScreen(
 
     val busy = uploadState.running || downloadState.running
 
-    // Hero Connect Screen when not paired with a PC yet
-    if (connectedHost == null && !busy && uploadState.confirmedFiles.isEmpty() && downloadState.receivedFiles.isEmpty()) {
+    // Hero Connect Screen when not paired and not running Phone-to-Phone Host mode
+    if (connectedHost == null && !hostState.running && !busy && uploadState.confirmedFiles.isEmpty() && downloadState.receivedFiles.isEmpty()) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -190,12 +204,12 @@ fun TransferScreen(
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(76.dp)
+                        .size(72.dp)
                         .clip(RoundedCornerShape(20.dp))
                         .background(nc.accentTint)
                         .border(1.5.dp, nc.accentBorder, RoundedCornerShape(20.dp)),
@@ -205,7 +219,7 @@ fun TransferScreen(
                         imageVector = Icons.Rounded.Shield,
                         contentDescription = null,
                         tint = nc.accent,
-                        modifier = Modifier.size(38.dp)
+                        modifier = Modifier.size(36.dp)
                     )
                 }
 
@@ -218,7 +232,7 @@ fun TransferScreen(
                 )
 
                 Text(
-                    text = "Отсканируйте QR в Secure Drop на ПК, чтобы передавать файлы, фото и текст напрямую.",
+                    text = "Отсканируйте QR на ПК или другом телефоне, либо покажите свой QR для приема.",
                     color = nc.textMuted,
                     fontSize = 14.sp,
                     lineHeight = 20.sp,
@@ -239,11 +253,28 @@ fun TransferScreen(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp)
+                        .height(50.dp)
                 ) {
                     Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Сканировать QR на ПК", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Сканировать QR", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                }
+
+                OutlinedButton(
+                    onClick = onStartHostMode,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, nc.accentBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = nc.accentTint,
+                        contentColor = nc.accentSoft
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                ) {
+                    Icon(Icons.Rounded.QrCode2, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Принять с телефона (QR)", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 }
 
                 OutlinedButton(
@@ -256,7 +287,7 @@ fun TransferScreen(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
+                        .height(46.dp)
                 ) {
                     Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(19.dp))
                     Spacer(Modifier.width(8.dp))
@@ -276,7 +307,7 @@ fun TransferScreen(
                     QuickFoldersStrip(
                         shortcuts = shortcuts,
                         onOpenDir = onOpenExplorerDir,
-                        modifier = Modifier.padding(top = 4.dp)
+                        modifier = Modifier.padding(top = 2.dp)
                     )
                 }
             }
@@ -310,7 +341,70 @@ fun TransferScreen(
                 }
             }
 
-            // Essential Quick Actions: Explorer + Receive from PC
+            // Phone-to-Phone Host QR & Status Card
+            if (hostState.running) {
+                item(key = "host_card") {
+                    HostModeCard(
+                        hostState = hostState,
+                        onRotateQr = onRotateHostQr,
+                        onStop = onStopHostMode,
+                        onSelectIp = onSelectHostIp
+                    )
+                }
+
+                if (hostState.receivingActive) {
+                    item(key = "host_rx_progress") {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = nc.surface,
+                            border = BorderStroke(1.dp, nc.accentBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Прием: ${hostState.currentRxFile}",
+                                        color = nc.text,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (hostState.rxSpeedMbps >= 0.1) {
+                                        Text(
+                                            text = "%.1f МБ/с".format(hostState.rxSpeedMbps),
+                                            color = nc.accentSoft,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                                if (hostState.rxTotalBytes > 0L) {
+                                    NeuroProgressBar(
+                                        progress = hostState.rxGotBytes.toFloat() / hostState.rxTotalBytes.coerceAtLeast(1L),
+                                        color = nc.success
+                                    )
+                                    Text(
+                                        text = "${formatBytes(hostState.rxGotBytes)} / ${formatBytes(hostState.rxTotalBytes)} (${hostState.rxPercent}%)",
+                                        color = nc.textMuted,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Essential Quick Actions: Explorer + Receive (Client) or Explorer-only outbox (Host)
             item(key = "actions") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
@@ -320,21 +414,23 @@ fun TransferScreen(
                         ActionTile(
                             icon = Icons.Rounded.FolderOpen,
                             title = "Проводник",
-                            subtitle = "Последняя папка",
+                            subtitle = if (hostState.running) "Отдать другому телефону" else "Последняя папка",
                             highlighted = true,
                             enabled = !busy,
                             onClick = onOpenExplorer,
                             modifier = Modifier.weight(1f)
                         )
-                        ActionTile(
-                            icon = Icons.Rounded.Download,
-                            title = if (downloadState.running) "Отменить" else "Забрать с ПК",
-                            subtitle = if (downloadState.running) "Идет прием..." else "Из «отдать»",
-                            danger = downloadState.running,
-                            enabled = !uploadState.running && connectedHost != null,
-                            onClick = if (downloadState.running) onCancelDownload else onStartDownload,
-                            modifier = Modifier.weight(1f)
-                        )
+                        if (!hostState.running) {
+                            ActionTile(
+                                icon = Icons.Rounded.Download,
+                                title = if (downloadState.running) "Отменить" else "Забрать",
+                                subtitle = if (downloadState.running) "Идет прием..." else "С другого устройства",
+                                danger = downloadState.running,
+                                enabled = !uploadState.running && connectedHost != null,
+                                onClick = if (downloadState.running) onCancelDownload else onStartDownload,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                     if (!busy && shortcuts.isNotEmpty()) {
                         QuickFoldersStrip(
@@ -349,7 +445,7 @@ fun TransferScreen(
             if (!busy) {
                 item(key = "textbox") {
                     val tfState = rememberTextFieldState(initialText = textDraft)
-                    LaunchedEffect(textDraft) {
+                    LaunchedEffect(textDraft, textSyncSeq) {
                         if (tfState.text.toString() != textDraft) {
                             tfState.setTextAndPlaceCursorAtEnd(textDraft)
                         }
@@ -361,13 +457,13 @@ fun TransferScreen(
                     }
                     val richReceiver = remember(onPasteClipData) {
                         ReceiveContentListener { transferableContent ->
-                            if (transferableContent.hasMediaType(MediaType.Image) ||
-                                transferableContent.clipEntry.clipData.let { cd ->
-                                    (0 until cd.itemCount).any { cd.getItemAt(it).uri != null }
-                                }
-                            ) {
-                                onPasteClipData(transferableContent.clipEntry.clipData)
-                                transferableContent.consume { it.uri != null }
+                            val cd = transferableContent.clipEntry.clipData
+                            val hasUri = (0 until cd.itemCount).any { cd.getItemAt(it).uri != null }
+                            if (transferableContent.hasMediaType(MediaType.Image) || hasUri) {
+                                // Synchronously captures open FD inside onReceive before permission revocation,
+                                // and consumes the ENTIRE clip (return null) so companion captions never leak as text.
+                                onPasteClipData(cd)
+                                null
                             } else {
                                 transferableContent
                             }
@@ -453,8 +549,9 @@ fun TransferScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            val qPrefix = if (hostState.running) "Готово к отдаче: " else "К отправке: "
                             Text(
-                                text = "К отправке: ${queuedFiles.size} ф. · ${formatBytes(queuedFiles.sumOf { it.size })}",
+                                text = "$qPrefix${queuedFiles.size} ф. · ${formatBytes(queuedFiles.sumOf { it.size })}",
                                 color = nc.text,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium,
@@ -638,8 +735,8 @@ fun TransferScreen(
                 }
             }
 
-            // 1-TAP OPEN / INSTALL RECEIVED FILES CARD
-            if (!downloadState.running && downloadState.receivedFiles.isNotEmpty()) {
+            // 1-TAP OPEN / INSTALL RECEIVED FILES CARD (works for both Client download & Host receive!)
+            if (!downloadState.running && displayedReceived.isNotEmpty()) {
                 item(key = "received_panel") {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -657,7 +754,7 @@ fun TransferScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    text = "Получено с ПК: ${downloadState.receivedFiles.size} ф.",
+                                    text = "Получено: ${displayedReceived.size} ф.",
                                     color = nc.text,
                                     fontWeight = FontWeight.SemiBold,
                                     fontSize = 14.sp,
@@ -674,7 +771,7 @@ fun TransferScreen(
                                 }
                                 Spacer(Modifier.width(4.dp))
                                 IconButton(
-                                    onClick = onDismissReceivedList,
+                                    onClick = if (hostState.running) onDismissHostReceivedList else onDismissReceivedList,
                                     modifier = Modifier.size(30.dp)
                                 ) {
                                     Icon(
@@ -687,7 +784,7 @@ fun TransferScreen(
                             }
 
                             val ctx = LocalContext.current
-                            val visibleReceived = if (showAllReceived) downloadState.receivedFiles.take(12) else downloadState.receivedFiles.take(3)
+                            val visibleReceived = if (showAllReceived) displayedReceived.take(12) else displayedReceived.take(3)
                             visibleReceived.forEach { rf ->
                                 var apkIcon by remember(rf.id, rf.filePath) { mutableStateOf<Bitmap?>(null) }
                                 LaunchedEffect(rf.id, rf.filePath) {
@@ -825,7 +922,7 @@ fun TransferScreen(
                                     }
                                 }
                             }
-                            if (downloadState.receivedFiles.size > 3) {
+                            if (displayedReceived.size > 3) {
                                 Surface(
                                     onClick = { showAllReceived = !showAllReceived },
                                     shape = RoundedCornerShape(8.dp),
@@ -839,7 +936,7 @@ fun TransferScreen(
                                         horizontalArrangement = Arrangement.Center
                                     ) {
                                         Text(
-                                            text = if (showAllReceived) "Свернуть" else "Показать еще ${downloadState.receivedFiles.size - 3}",
+                                            text = if (showAllReceived) "Свернуть" else "Показать еще ${displayedReceived.size - 3}",
                                             color = nc.textSecondary,
                                             fontSize = 12.sp
                                         )
@@ -1145,64 +1242,208 @@ fun TransferScreen(
             }
         }
 
-        // Fixed Bottom Primary CTA Bar
-        Surface(
-            color = nc.surface,
-            border = BorderStroke(1.dp, nc.border),
-            modifier = Modifier.fillMaxWidth()
+        // Fixed Bottom Primary CTA Bar (hidden in Host Mode since files/text are served automatically on pull)
+        if (!hostState.running) {
+            Surface(
+                color = nc.surface,
+                border = BorderStroke(1.dp, nc.border),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    if (uploadState.running) {
+                        OutlinedButton(
+                            onClick = onCancelUpload,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, nc.errorBorder),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = nc.errorTint,
+                                contentColor = nc.error
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                        ) {
+                            Text("Отменить отправку", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        val canSend = connectedHost != null && !downloadState.running &&
+                            (queuedFiles.isNotEmpty() || textDraft.isNotBlank())
+                        Button(
+                            onClick = if (connectedHost == null) onScanQr else onStartUpload,
+                            enabled = connectedHost == null || canSend,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = nc.accent,
+                                contentColor = nc.onAccent,
+                                disabledContainerColor = nc.raised,
+                                disabledContentColor = nc.textHint
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (connectedHost == null) Icons.Rounded.QrCodeScanner else Icons.AutoMirrored.Rounded.Send,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = when {
+                                    connectedHost == null -> "Сканировать QR для отправки"
+                                    queuedFiles.isNotEmpty() -> "Отправить (${queuedFiles.size} · ${formatBytes(queuedFiles.sumOf { it.size })})"
+                                    textDraft.isNotBlank() -> "Отправить текст"
+                                    else -> "Выберите файлы для отправки"
+                                },
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HostModeCard(
+    hostState: HostState,
+    onRotateQr: () -> Unit,
+    onStop: () -> Unit,
+    onSelectIp: (String) -> Unit
+) {
+    val nc = LocalNeuroColors.current
+    val qrBitmap = remember(hostState.qrLink) {
+        hostState.qrLink?.let { PhoneHostServer.renderQrBitmap(it, 520) }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = nc.surface,
+        border = BorderStroke(1.dp, if (hostState.paired) nc.successBorder else nc.accentBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                if (uploadState.running) {
-                    OutlinedButton(
-                        onClick = onCancelUpload,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, nc.errorBorder),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = nc.errorTint,
-                            contentColor = nc.error
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                    ) {
-                        Text("Отменить отправку", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                } else {
-                    val canSend = connectedHost != null && !downloadState.running &&
-                        (queuedFiles.isNotEmpty() || textDraft.isNotBlank())
-                    Button(
-                        onClick = if (connectedHost == null) onScanQr else onStartUpload,
-                        enabled = connectedHost == null || canSend,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = nc.accent,
-                            contentColor = nc.onAccent,
-                            disabledContainerColor = nc.raised,
-                            disabledContentColor = nc.textHint
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (connectedHost == null) Icons.Rounded.QrCodeScanner else Icons.AutoMirrored.Rounded.Send,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
+            if (hostState.paired) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = nc.success,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = when {
-                                connectedHost == null -> "Сканировать QR для отправки"
-                                queuedFiles.isNotEmpty() -> "Отправить (${queuedFiles.size} · ${formatBytes(queuedFiles.sumOf { it.size })})"
-                                textDraft.isNotBlank() -> "Отправить текст"
-                                else -> "Выберите файлы для отправки"
-                            },
+                            text = "Телефон подключен",
+                            color = nc.text,
                             fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "QR закрыт · можно принимать и отдавать файлы",
+                            color = nc.textMuted,
+                            fontSize = 12.sp
                         )
                     }
+                }
+            } else {
+                Text(
+                    text = "Отсканируйте на другом телефоне",
+                    color = nc.text,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center
+                )
+                if (qrBitmap != null) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color.White,
+                        modifier = Modifier.padding(vertical = 2.dp)
+                    ) {
+                        Image(
+                            bitmap = qrBitmap.asImageBitmap(),
+                            contentDescription = "QR для подключения телефона",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .size(210.dp)
+                                .padding(10.dp)
+                        )
+                    }
+                }
+                if (hostState.networks.size > 1) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
+                        hostState.networks.forEachIndexed { idx, opt ->
+                            val active = opt.ip == hostState.selectedIp
+                            val dupLabel = hostState.networks.count { it.label == opt.label } > 1
+                            val lbl = if (dupLabel) "${opt.label} ${idx + 1}" else opt.label
+                            Surface(
+                                onClick = { onSelectIp(opt.ip) },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (active) nc.accentTint else nc.raised,
+                                border = BorderStroke(1.dp, if (active) nc.accentBorder else nc.border)
+                            ) {
+                                Text(
+                                    text = lbl,
+                                    color = if (active) nc.accentSoft else nc.textSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onRotateQr,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, nc.border),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = nc.raised,
+                        contentColor = nc.text
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp)
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Новый QR", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+                OutlinedButton(
+                    onClick = onStop,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, nc.errorBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = nc.errorTint,
+                        contentColor = nc.error
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp)
+                ) {
+                    Icon(Icons.Rounded.StopCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Остановить", fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 }
             }
         }

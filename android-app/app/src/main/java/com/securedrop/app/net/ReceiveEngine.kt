@@ -66,7 +66,7 @@ object ReceiveEngine {
     @Synchronized
     fun prepare(): String? {
         if (running || TransferEngine.running) return "Передача уже выполняется"
-        val paired = SessionStore.current() ?: return "Сначала отсканируйте QR на ПК"
+        val paired = SessionStore.current() ?: return "Сначала отсканируйте QR"
         activeLink = paired.link
         activeSession = paired.session
         cancelled = false
@@ -75,7 +75,7 @@ object ReceiveEngine {
         filesTotal = 0
         filesDone = 0
         currentFile = ""
-        message = "Подключение к ПК..."
+        message = "Подключение..."
         succeededFlag = false
         startedAt = System.currentTimeMillis()
         gotBytes.set(0L)
@@ -153,7 +153,7 @@ object ReceiveEngine {
             val now = System.currentTimeMillis()
             rxDir.listFiles()?.forEach { if (now - it.lastModified() > STALE_MS) it.delete() }
 
-            val session = activeSession ?: throw IOException("Нет подключения - отсканируйте QR на ПК")
+            val session = activeSession ?: throw IOException("Нет подключения - отсканируйте QR")
 
             if (cancelled) throw IOException("Отменено")
             val listPlain = try {
@@ -161,7 +161,7 @@ object ReceiveEngine {
             } catch (e: HttpStatusException) {
                 if (e.code == 403) {
                     SessionStore.clear()
-                    throw IOException("Подключение сброшено на ПК - отсканируйте новый QR")
+                    throw IOException("Подключение сброшено - отсканируйте новый QR")
                 }
                 throw e
             }
@@ -171,7 +171,7 @@ object ReceiveEngine {
             filesTotal = arr.length()
             if (filesTotal == 0) {
                 succeededFlag = true
-                message = "На ПК в папке «отдать» нет файлов"
+                message = "Нет файлов для приема"
                 return
             }
 

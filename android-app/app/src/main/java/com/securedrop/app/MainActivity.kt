@@ -69,6 +69,7 @@ import com.securedrop.app.net.DraftStore
 import com.securedrop.app.net.ExplorerEntry
 import com.securedrop.app.net.ItemStatus
 import com.securedrop.app.net.PastePreview
+import com.securedrop.app.net.PhoneHostServer
 import com.securedrop.app.net.ReceiveEngine
 import com.securedrop.app.net.ReceivedFile
 import com.securedrop.app.net.SelectedFile
@@ -209,6 +210,7 @@ private fun SecureDropRoot(
     val connectedHost by SessionStore.activeHost.collectAsState()
     val queuedFiles by DraftStore.queuedFiles.collectAsState()
     val textDraft by DraftStore.textDraft.collectAsState()
+    val textSyncSeq by DraftStore.textSyncSeq.collectAsState()
     val shareNotice by DraftStore.shareNotice.collectAsState()
     val pastePreview by DraftStore.pastePreview.collectAsState()
     var bannerText by remember { mutableStateOf<String?>(null) }
@@ -221,6 +223,7 @@ private fun SecureDropRoot(
 
     val uploadState by TransferEngine.state.collectAsState()
     val downloadState by ReceiveEngine.state.collectAsState()
+    val hostState by PhoneHostServer.state.collectAsState()
 
     // Safe Back on Transfer tab: hide app to background without destroying Activity or draft state
     BackHandler(enabled = activeTab == 0) {
@@ -313,13 +316,14 @@ private fun SecureDropRoot(
             return@rememberLauncherForActivityResult
         }
 
-        showBanner("Подключаюсь к ПК...", BannerTone.INFO)
+        showBanner("Подключаюсь...", BannerTone.INFO)
         scope.launch {
             try {
+                PhoneHostServer.stop()
                 withContext(Dispatchers.IO) { SessionStore.pair(raw) }
-                showBanner("Подключено к ПК", BannerTone.SUCCESS)
+                showBanner("Подключено", BannerTone.SUCCESS)
             } catch (e: Exception) {
-                showBanner(e.message ?: "Не удалось подключиться к ПК", BannerTone.ERROR)
+                showBanner(e.message ?: "Не удалось подключиться", BannerTone.ERROR)
             }
         }
     }
@@ -381,6 +385,33 @@ private fun SecureDropRoot(
             } catch (_: Exception) {
                 ctx.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
             }
+        }
+    }
+
+    fun startHostMode() {
+        ensureNotifPermission()
+        scope.launch {
+            val err = withContext(Dispatchers.IO) { PhoneHostServer.start(ctx) }
+            if (err != null) {
+                showBanner(err, BannerTone.ERROR)
+            } else {
+                bannerText = null
+                try {
+                    TransferService.launchHost(ctx)
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun stopHostMode() {
+        PhoneHostServer.stop()
+        showBanner("Режим приема остановлен", BannerTone.INFO)
+    }
+
+    fun rotateHostQr() {
+        scope.launch {
+            withContext(Dispatchers.IO) { PhoneHostServer.rotateQr() }
+            showBanner("Создан новый QR", BannerTone.SUCCESS)
         }
     }
 
@@ -504,6 +535,9 @@ private fun SecureDropRoot(
                     )
                 )
             }
+            !res.error.isNullOrBlank() -> {
+                showBanner(res.error, BannerTone.ERROR)
+            }
             !res.text.isNullOrBlank() -> {
                 DraftStore.appendSharedText(res.text)
                 showBanner("Текст добавлен", BannerTone.INFO)
@@ -515,14 +549,17 @@ private fun SecureDropRoot(
     }
 
     fun pasteClipData(clip: ClipData) {
+        // Capture ParcelFileDescriptors synchronously BEFORE ReceiveContentListener returns & revokes URI grants!
+        val captured = FileExplorerRepo.captureClipDataSync(ctx, clip)
         scope.launch {
-            applyClipboardImport(FileExplorerRepo.importClipData(ctx, clip), showEmpty = false)
+            applyClipboardImport(FileExplorerRepo.importCapturedClip(ctx, captured), showEmpty = false)
         }
     }
 
     fun pasteFromClipboard() {
+        val captured = FileExplorerRepo.captureSystemClipboardSync(ctx)
         scope.launch {
-            applyClipboardImport(FileExplorerRepo.readClipboardForSend(ctx), showEmpty = true)
+            applyClipboardImport(FileExplorerRepo.importCapturedClip(ctx, captured), showEmpty = true)
         }
     }
 
@@ -651,6 +688,8 @@ private fun SecureDropRoot(
             if (activeTab == 0) {
                 NeuroTopBar(
                     connectedHost = connectedHost,
+                    hostRunning = hostState.running,
+                    hostPaired = hostState.paired,
                     onScanQr = ::launchQrScan,
                     onOpenAbout = { showAboutDialog = true },
                     onOpenTheme = { showThemeDialog = true }
@@ -662,8 +701,10 @@ private fun SecureDropRoot(
                     JourneyFlowersBackdrop(modifier = Modifier.fillMaxSize())
                     TransferScreen(
                         connectedHost = connectedHost,
+                        hostState = hostState,
                         queuedFiles = queuedFiles,
                         textDraft = textDraft,
+                        textSyncSeq = textSyncSeq,
                         onTextDraftChange = ::onTextDraftEdited,
                         uploadState = uploadState,
                         downloadState = downloadState,
@@ -671,6 +712,11 @@ private fun SecureDropRoot(
                         bannerTone = bannerTone,
                         onDismissBanner = { bannerText = null },
                         onScanQr = ::launchQrScan,
+                        onStartHostMode = ::startHostMode,
+                        onStopHostMode = ::stopHostMode,
+                        onRotateHostQr = ::rotateHostQr,
+                        onSelectHostIp = { ip -> PhoneHostServer.selectIp(ip) },
+                        onDismissHostReceivedList = { PhoneHostServer.clearReceivedList() },
                         onOpenExplorer = { DraftStore.setActiveTab(1) },
                         shortcuts = explorerShortcuts,
                         onOpenExplorerDir = { dir ->

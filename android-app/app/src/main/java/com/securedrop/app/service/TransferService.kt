@@ -12,6 +12,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import com.securedrop.app.net.PhoneHostServer
 import com.securedrop.app.net.ReceiveEngine
 import com.securedrop.app.net.TransferEngine
 
@@ -26,6 +27,8 @@ class TransferService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     @Volatile private var isRx: Boolean = false
+    @Volatile private var isHost: Boolean = false
+    @Volatile private var hostMonitorThread: Thread? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -33,15 +36,66 @@ class TransferService : Service() {
         if (intent?.action == ACTION_CANCEL) {
             TransferEngine.cancel()
             ReceiveEngine.cancel()
+            if (PhoneHostServer.isRunning) {
+                PhoneHostServer.stop()
+            }
             return START_NOT_STICKY
         }
         ensureChannels(this)
         // Clear any old finished summary when a new transfer starts
         nm().cancel(ID_RESULT)
 
-        val wantRx = intent?.getStringExtra(EXTRA_MODE) == MODE_RX
+        val mode = intent?.getStringExtra(EXTRA_MODE)
+        if (mode == MODE_HOST) {
+            val initial = buildOngoingNotification(
+                text = PhoneHostServer.notificationLine(),
+                pct = 0,
+                indeterminate = false,
+                icon = ICON_RX,
+                cancelLabel = "Остановить"
+            )
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(ID_ONGOING, initial, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(ID_ONGOING, initial)
+            }
+            if (!PhoneHostServer.isRunning) {
+                removeForegroundAndStop()
+                return START_NOT_STICKY
+            }
+            isHost = true
+            acquireLocks()
+            if (hostMonitorThread?.isAlive != true) {
+                hostMonitorThread = Thread({
+                    while (PhoneHostServer.isRunning) {
+                        val st = PhoneHostServer.state.value
+                        nm().notify(
+                            ID_ONGOING,
+                            buildOngoingNotification(
+                                text = PhoneHostServer.notificationLine(),
+                                pct = if (st.receivingActive) st.rxPercent else 0,
+                                indeterminate = false,
+                                icon = ICON_RX,
+                                cancelLabel = "Остановить"
+                            )
+                        )
+                        try {
+                            Thread.sleep(700)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                    isHost = false
+                    releaseLocks()
+                    removeForegroundAndStop()
+                }, "sd-host-monitor").apply { start() }
+            }
+            return START_NOT_STICKY
+        }
+
+        val wantRx = mode == MODE_RX
         val initial = buildOngoingNotification(
-            text = if (wantRx) "Подключение к ПК..." else "Подготовка передачи...",
+            text = if (wantRx) "Подключение..." else "Подготовка передачи...",
             pct = 0,
             indeterminate = true,
             icon = if (wantRx) ICON_RX else ICON_TX
@@ -157,15 +211,23 @@ class TransferService : Service() {
     }
 
     @Suppress("DEPRECATION")
-    private fun buildOngoingNotification(text: String, pct: Int, indeterminate: Boolean, icon: Int): Notification {
+    private fun buildOngoingNotification(
+        text: String,
+        pct: Int,
+        indeterminate: Boolean,
+        icon: Int,
+        cancelLabel: String = "Отмена"
+    ): Notification {
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CH_ONGOING) else Notification.Builder(this)
         b.setSmallIcon(icon)
             .setContentTitle("Secure Drop")
             .setContentText(text)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
-            .setProgress(100, pct, indeterminate)
-            .addAction(Notification.Action.Builder(null, "Отмена", cancelIntent()).build())
+            .addAction(Notification.Action.Builder(null, cancelLabel, cancelIntent()).build())
+        if (indeterminate || pct > 0) {
+            b.setProgress(100, pct, indeterminate)
+        }
         launchIntent()?.let { b.setContentIntent(it) }
         return b.build()
     }
@@ -189,6 +251,7 @@ class TransferService : Service() {
         const val CH_RESULT = "securedrop_result"
         const val EXTRA_MODE = "mode"
         const val MODE_RX = "rx"
+        const val MODE_HOST = "host"
         const val ACTION_CANCEL = "com.securedrop.app.action.CANCEL"
         private const val ICON_TX = android.R.drawable.stat_sys_upload
         private const val ICON_RX = android.R.drawable.stat_sys_download
@@ -213,6 +276,11 @@ class TransferService : Service() {
         fun launch(ctx: Context, isReceive: Boolean) {
             val i = Intent(ctx, TransferService::class.java)
             if (isReceive) i.putExtra(EXTRA_MODE, MODE_RX)
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+        }
+
+        fun launchHost(ctx: Context) {
+            val i = Intent(ctx, TransferService::class.java).putExtra(EXTRA_MODE, MODE_HOST)
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
         }
     }

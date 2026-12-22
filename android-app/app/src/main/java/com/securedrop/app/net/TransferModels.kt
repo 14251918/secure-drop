@@ -82,6 +82,9 @@ object DraftStore {
     private val _textDraft = MutableStateFlow("")
     val textDraft: StateFlow<String> = _textDraft.asStateFlow()
 
+    private val _textSyncSeq = MutableStateFlow(0)
+    val textSyncSeq: StateFlow<Int> = _textSyncSeq.asStateFlow()
+
     private val _activeTab = MutableStateFlow(0)
     val activeTab: StateFlow<Int> = _activeTab.asStateFlow()
 
@@ -131,6 +134,7 @@ object DraftStore {
 
     fun setTextDraft(value: String) {
         _textDraft.value = value
+        _textSyncSeq.value = _textSyncSeq.value + 1
     }
 
     fun appendSharedText(text: String) {
@@ -187,7 +191,31 @@ data class DownloadState(
     val receivedFiles: List<ReceivedFile> = emptyList()
 ) {
     val percent: Int
-        get() = if (totalBytes <= 0L) 0 else ((gotBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+        get() = if (totalBytes <= 0L) 0 else ((gotBytes * 100L) / totalBytes).toInt().coerceAtLeast(0).coerceAtMost(100)
+}
+
+data class HostNetworkOption(
+    val label: String,
+    val ip: String
+)
+
+data class HostState(
+    val running: Boolean = false,
+    val port: Int = 8443,
+    val networks: List<HostNetworkOption> = emptyList(),
+    val selectedIp: String? = null,
+    val qrLink: String? = null,
+    val paired: Boolean = false,
+    val receivingActive: Boolean = false,
+    val currentRxFile: String = "",
+    val rxGotBytes: Long = 0L,
+    val rxTotalBytes: Long = 0L,
+    val rxSpeedMbps: Double = 0.0,
+    val receivedFiles: List<ReceivedFile> = emptyList(),
+    val error: String? = null
+) {
+    val rxPercent: Int
+        get() = if (rxTotalBytes <= 0L) 0 else ((rxGotBytes * 100L) / rxTotalBytes).toInt().coerceIn(0, 100)
 }
 
 enum class SortMode(val label: String) {

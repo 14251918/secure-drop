@@ -60,11 +60,19 @@ import com.securedrop.app.ui.theme.neuroColorsFor
 @Composable
 fun NeuroTopBar(
     connectedHost: String?,
+    hostRunning: Boolean,
+    hostPaired: Boolean,
     onScanQr: () -> Unit,
     onOpenAbout: () -> Unit,
     onOpenTheme: () -> Unit
 ) {
     val nc = LocalNeuroColors.current
+    val statusLabel: String? = when {
+        hostRunning && hostPaired -> "Телефон подключен"
+        hostRunning -> "Ожидание по QR"
+        connectedHost != null -> "Подключено"
+        else -> null
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -98,7 +106,7 @@ fun NeuroTopBar(
 
             Column(modifier = Modifier.weight(1f)) {
                 BrandHeaderTitle(text = "Secure Drop")
-                if (connectedHost != null) {
+                if (statusLabel != null) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -107,11 +115,11 @@ fun NeuroTopBar(
                             modifier = Modifier
                                 .size(7.dp)
                                 .clip(CircleShape)
-                                .background(nc.success)
+                                .background(if (hostRunning && !hostPaired) nc.accentSoft else nc.success)
                         )
                         Text(
-                            text = "Подключено к ПК",
-                            color = nc.success,
+                            text = statusLabel,
+                            color = if (hostRunning && !hostPaired) nc.accentSoft else nc.success,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
@@ -125,7 +133,7 @@ fun NeuroTopBar(
             NeuroHeaderActionButton(
                 icon = Icons.Rounded.QrCodeScanner,
                 label = "QR",
-                active = connectedHost == null,
+                active = connectedHost == null && !hostRunning,
                 contentDesc = "Сканировать QR-код",
                 onClick = onScanQr
             )
@@ -453,7 +461,7 @@ fun AboutAppDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "Прямой обмен файлами и буфером обмена по локальному Wi-Fi без облака и аккаунтов.",
+                    text = "Прямой обмен файлами и буфером обмена между телефонами и ПК по локальному Wi-Fi без облака и аккаунтов.",
                     color = nc.textMuted,
                     fontSize = 13.sp,
                     lineHeight = 18.sp

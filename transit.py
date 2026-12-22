@@ -1430,7 +1430,7 @@ def run_gui(ctrl: ServerController, awake_info: str) -> None:
         hdr_row.pack(fill="x")
         tk.Label(hdr_row, text="Secure Drop", bg=pal.bg, fg=pal.text, font=(sans, 14, "bold")).pack(side="left")
         tk.Label(
-            hdr_row, text="v2.4.0", bg=pal.accent_bg, fg=pal.accent_soft,
+            hdr_row, text="v2.5.0", bg=pal.accent_bg, fg=pal.accent_soft,
             font=(mono, 9, "bold"), padx=7, pady=2,
         ).pack(side="left", padx=(8, 0))
 

@@ -159,7 +159,7 @@ object TransferEngine {
     @Synchronized
     fun prepare(ctx: Context, selected: List<SelectedFile>): String? {
         if (running || ReceiveEngine.running) return "Передача уже выполняется"
-        val paired = SessionStore.current() ?: return "Сначала отсканируйте QR на ПК"
+        val paired = SessionStore.current() ?: return "Сначала отсканируйте QR"
         val parsed = paired.link
         val list = ArrayList<UploadItem>()
         val seen = HashSet<String>()
@@ -196,7 +196,7 @@ object TransferEngine {
         claimed.set(false)
         startedAt = System.currentTimeMillis()
         endedAt = 0L
-        message = "Подключение к ПК..."
+        message = "Подключение..."
         running = true
         publishSnapshot()
         return null
@@ -275,10 +275,10 @@ object TransferEngine {
             } catch (_: Exception) {}
 
             // 1. Reuse already-established Post-Quantum session (paired at QR scan time)
-            val session = activeSession ?: throw IOException("Нет подключения - отсканируйте QR на ПК")
+            val session = activeSession ?: throw IOException("Нет подключения - отсканируйте QR")
 
             if (cancelled) throw IOException("Отменено")
-            message = "Проверка файлов на ПК..."
+            message = "Проверка файлов..."
             publishSnapshot()
 
             // 2. Query server state (/q)
@@ -291,7 +291,7 @@ object TransferEngine {
             } catch (e: HttpStatusException) {
                 if (e.code == 403) {
                     SessionStore.clear()
-                    throw IOException("Подключение сброшено на ПК - отсканируйте новый QR")
+                    throw IOException("Подключение сброшено - отсканируйте новый QR")
                 }
                 throw e
             }
@@ -320,7 +320,7 @@ object TransferEngine {
             for (x in ordered) {
                 if (x.srv == "done") {
                     x.status = ItemStatus.OK
-                    x.note = "подтвержден на ПК"
+                    x.note = "подтвержден"
                     x.done.set(x.totalChunks)
                     recordConfirmed(x)
                     continue

@@ -14,6 +14,7 @@ import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -53,8 +54,26 @@ data class ClipboardImportResult(
     val files: List<SelectedFile> = emptyList(),
     val text: String? = null,
     val strippedImages: Int = 0,
-    val sourcePaths: List<String> = emptyList()
+    val sourcePaths: List<String> = emptyList(),
+    val error: String? = null
 )
+
+data class StagedClipUri(
+    val uri: Uri,
+    val pfd: ParcelFileDescriptor?,
+    val mime: String?,
+    val displayName: String?
+)
+
+data class CapturedClip(
+    val uris: List<StagedClipUri> = emptyList(),
+    val textItems: List<String> = emptyList(),
+    val clipTimestampMs: Long = 0L,
+    val fromSystemClipboard: Boolean = false
+) {
+    val hasMediaUris: Boolean get() = uris.isNotEmpty()
+    val isEmpty: Boolean get() = uris.isEmpty() && textItems.isEmpty()
+}
 
 data class FileOpResult(
     val okCount: Int,
@@ -748,23 +767,189 @@ object FileExplorerRepo {
     }
 
     /**
-     * Imports photos/files/paths/text from Android clipboard into send queue,
-     * stripping all EXIF/XMP/C2PA/comment metadata from images automatically.
+     * Resolves best MIME type for a clipboard URI using ContentResolver first,
+     * then falling back to ClipDescription MIME types (critical for Gboard/Samsung screenshot chips).
      */
-    suspend fun readClipboardForSend(ctx: Context): ClipboardImportResult = withContext(Dispatchers.IO) {
-        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            ?: return@withContext ClipboardImportResult()
-        val clip = cm.primaryClip ?: return@withContext ClipboardImportResult()
-        importClipData(ctx, clip)
+    internal fun resolveClipMime(resolverMime: String?, descriptionMimes: List<String>): String? {
+        if (!resolverMime.isNullOrBlank() && resolverMime != "*/*") return resolverMime
+        return descriptionMimes.firstOrNull { it.startsWith("image/", ignoreCase = true) }
+            ?: descriptionMimes.firstOrNull {
+                it.isNotBlank() && !it.startsWith("text/", ignoreCase = true) && it != "*/*"
+            }
+            ?: resolverMime
     }
 
     /**
-     * Imports any ClipData (from keyboard rich-paste / Gboard clipboard / drag-and-drop / Ctrl+V),
-     * stripping EXIF/GPS/XMP/C2PA/comment metadata from images automatically.
+     * Pure helper for selecting a newly captured screenshot that is strictly newer than
+     * the system clipboard text timestamp (matches Gboard/Samsung clipboard behavior on Android,
+     * where taking a screenshot saves to Screenshots/ without updating ClipboardManager.primaryClip).
      */
-    suspend fun importClipData(ctx: Context, clip: ClipData): ClipboardImportResult = withContext(Dispatchers.IO) {
-        if (clip.itemCount <= 0) return@withContext ClipboardImportResult()
+    internal fun findNewestScreenshotInDirs(
+        dirs: List<File>,
+        afterMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = 15L * 60_000L
+    ): File? {
+        val effectiveMaxAge = if (afterMs > 0L) maxAgeMs else minOf(maxAgeMs, 3L * 60_000L)
+        var best: File? = null
+        var bestMod = Long.MIN_VALUE
+        for (dir in dirs) {
+            if (!dir.isDirectory) continue
+            val children = dir.listFiles() ?: continue
+            for (f in children) {
+                if (!f.isFile || f.name.startsWith(".") || f.length() <= 0L) continue
+                val ext = f.extension.lowercase()
+                if (ext !in ExplorerEntry.IMAGE_EXTS) continue
+                val mod = f.lastModified()
+                if (mod <= 0L || mod > nowMs + 5_000L) continue
+                if (nowMs - mod > effectiveMaxAge) continue
+                if (afterMs > 0L && mod <= afterMs) continue
+                if (mod > bestMod) {
+                    bestMod = mod
+                    best = f
+                }
+            }
+        }
+        return best
+    }
 
+    private fun screenshotDirs(): List<File> {
+        val root = primaryRoot()
+        return listOf(
+            File(root, "Pictures/Screenshots"),
+            File(root, "DCIM/Screenshots"),
+            File(root, "Screenshots")
+        )
+    }
+
+    private fun findNewerScreenshotViaMediaStore(
+        ctx: Context,
+        afterMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = 15L * 60_000L
+    ): Pair<Uri, String>? {
+        val effectiveMaxAge = if (afterMs > 0L) maxAgeMs else minOf(maxAgeMs, 3L * 60_000L)
+        val minTimeMs = maxOf(nowMs - effectiveMaxAge, if (afterMs > 0L) afterMs + 1L else 0L)
+        val cols = mutableListOf(
+            android.provider.MediaStore.Images.Media._ID,
+            android.provider.MediaStore.Images.Media.DISPLAY_NAME,
+            android.provider.MediaStore.Images.Media.DATE_ADDED,
+            android.provider.MediaStore.Images.Media.DATE_MODIFIED
+        )
+        if (Build.VERSION.SDK_INT >= 29) {
+            cols.add(android.provider.MediaStore.Images.Media.RELATIVE_PATH)
+        }
+        return try {
+            ctx.contentResolver.query(
+                android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                cols.toTypedArray(),
+                "${android.provider.MediaStore.Images.Media.DATE_ADDED} >= ?",
+                arrayOf(((minTimeMs / 1000L) - 2L).coerceAtLeast(0L).toString()),
+                "${android.provider.MediaStore.Images.Media.DATE_ADDED} DESC"
+            )?.use { c ->
+                var checked = 0
+                while (c.moveToNext() && checked < 20) {
+                    checked++
+                    val id = c.getLong(0)
+                    val name = c.getString(1) ?: continue
+                    if (name.startsWith(".")) continue
+                    val addedMs = c.getLong(2) * 1000L
+                    val modMs = c.getLong(3) * 1000L
+                    val ts = maxOf(addedMs, modMs)
+                    if (ts < minTimeMs || ts > nowMs + 5_000L) continue
+                    val relPath = if (Build.VERSION.SDK_INT >= 29 && cols.size > 4) c.getString(4).orEmpty() else ""
+                    val isShot = relPath.contains("Screenshot", ignoreCase = true) ||
+                        name.startsWith("Screenshot", ignoreCase = true) ||
+                        name.startsWith("Screen_", ignoreCase = true)
+                    if (isShot) {
+                        val uri = android.content.ContentUris.withAppendedId(
+                            android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                            id
+                        )
+                        return@use Pair(uri, name)
+                    }
+                }
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * MUST be called synchronously on the receiving thread (e.g. inside ReceiveContentListener.onReceive
+     * or immediately after ClipboardManager.primaryClip) BEFORE Android revokes transient URI read permissions!
+     * Opens kernel ParcelFileDescriptors right away and enforces strict URI-over-text priority.
+     */
+    fun captureClipDataSync(ctx: Context, clip: ClipData, fromSystemClipboard: Boolean = false): CapturedClip {
+        if (clip.itemCount <= 0) return CapturedClip(fromSystemClipboard = fromSystemClipboard)
+        val descMimes = ArrayList<String>()
+        val desc = clip.description
+        val clipTs = if (Build.VERSION.SDK_INT >= 26) (desc?.timestamp ?: 0L) else 0L
+        if (desc != null) {
+            for (mIdx in 0 until desc.mimeTypeCount) {
+                desc.getMimeType(mIdx)?.let { descMimes.add(it) }
+            }
+        }
+
+        // Pass 1: capture ALL URI items synchronously while InputContentInfo / clipboard URI grants are alive
+        val stagedUris = ArrayList<StagedClipUri>()
+        for (i in 0 until clip.itemCount) {
+            val uri = clip.getItemAt(i).uri ?: continue
+            val pfd = try {
+                ctx.contentResolver.openFileDescriptor(uri, "r")
+                    ?: ctx.contentResolver.openAssetFileDescriptor(uri, "r")?.parcelFileDescriptor
+            } catch (_: Exception) {
+                null
+            }
+            val resolverMime = try { ctx.contentResolver.getType(uri) } catch (_: Exception) { null }
+            val mime = resolveClipMime(resolverMime, descMimes)
+            var displayName: String? = null
+            try {
+                ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst() && !c.isNull(0)) displayName = c.getString(0)
+                }
+            } catch (_: Exception) {}
+            stagedUris.add(StagedClipUri(uri = uri, pfd = pfd, mime = mime, displayName = displayName))
+        }
+        // Strict priority: if the clip carries any image/file URI, ignore companion caption/label text
+        if (stagedUris.isNotEmpty()) {
+            return CapturedClip(
+                uris = stagedUris,
+                clipTimestampMs = clipTs,
+                fromSystemClipboard = fromSystemClipboard
+            )
+        }
+
+        // Pass 2: text items (only when no URI items exist in the ClipData)
+        val texts = ArrayList<String>()
+        for (i in 0 until clip.itemCount) {
+            val item = clip.getItemAt(i)
+            val txt = (item.text ?: item.coerceToText(ctx))?.toString()?.trim().orEmpty()
+            if (txt.isNotEmpty()) texts.add(txt)
+        }
+        return CapturedClip(
+            textItems = texts,
+            clipTimestampMs = clipTs,
+            fromSystemClipboard = fromSystemClipboard
+        )
+    }
+
+    /** Captures the current system clipboard synchronously (safe to call on Main thread before launching IO work). */
+    fun captureSystemClipboardSync(ctx: Context): CapturedClip {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            ?: return CapturedClip(fromSystemClipboard = true)
+        val clip = cm.primaryClip ?: return CapturedClip(fromSystemClipboard = true)
+        return captureClipDataSync(ctx, clip, fromSystemClipboard = true)
+    }
+
+    /**
+     * Processes a synchronously captured [CapturedClip] on Dispatchers.IO:
+     * reads already-opened ParcelFileDescriptors (survives permission revocation), strips image metadata,
+     * checks for screenshots newer than the clipboard text when triggered by the Paste button,
+     * and never silently falls back to stale text if a media URI failed to read.
+     */
+    suspend fun importCapturedClip(ctx: Context, captured: CapturedClip): ClipboardImportResult = withContext(Dispatchers.IO) {
         val clipDir = File(ctx.cacheDir, "clip").apply { mkdirs() }
         val cutoff = System.currentTimeMillis() - 12 * 3600_000L
         clipDir.listFiles()?.forEach { if (it.lastModified() < cutoff) it.delete() }
@@ -772,56 +957,119 @@ object FileExplorerRepo {
         val files = ArrayList<SelectedFile>()
         val sourcePaths = ArrayList<String>()
         var stripped = 0
-        var plainText: String? = null
 
-        for (i in 0 until clip.itemCount) {
-            val item = clip.getItemAt(i)
-            val uri = item.uri
-            if (uri != null) {
+        if (captured.hasMediaUris) {
+            for (staged in captured.uris) {
                 try {
-                    val mime = ctx.contentResolver.getType(uri)
-                    var displayName: String? = null
-                    ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                        if (c.moveToFirst()) displayName = c.getString(0)
-                    }
-                    val guessedExt = mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) } ?: "bin"
-                    val name = displayName?.takeIf { it.isNotBlank() } ?: "clipboard-${System.currentTimeMillis()}.$guessedExt"
+                    val mime = staged.mime
+                    val guessedExt = mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+                        ?.takeIf { it.isNotBlank() } ?: "png"
+                    val name = staged.displayName?.takeIf { it.isNotBlank() }
+                        ?: "clipboard-${System.currentTimeMillis()}.$guessedExt"
                     val ext = name.substringAfterLast('.', "").lowercase()
-                    val isImg = mime?.startsWith("image/") == true || ext in ExplorerEntry.IMAGE_EXTS
-                    if (isImg) {
-                        val raw = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: continue
-                        val (outFile, cleanName) = writeCleanClipImage(clipDir, raw, name, mime)
-                        stripped++
-                        files.add(
+                    val isImg = mime?.startsWith("image/", ignoreCase = true) == true || ext in ExplorerEntry.IMAGE_EXTS
+
+                    val inputStream: java.io.InputStream? = staged.pfd?.let { java.io.FileInputStream(it.fileDescriptor) }
+                        ?: try { ctx.contentResolver.openInputStream(staged.uri) } catch (_: Exception) { null }
+
+                    if (inputStream == null) continue
+                    try {
+                        if (isImg) {
+                            val raw = inputStream.use { it.readBytes() }
+                            if (raw.isEmpty()) continue
+                            val (outFile, cleanName) = writeCleanClipImage(clipDir, raw, name, mime)
+                            stripped++
+                            files.add(
+                                SelectedFile(
+                                    id = "clip:${outFile.absolutePath}",
+                                    name = cleanName,
+                                    size = outFile.length(),
+                                    filePath = outFile.absolutePath,
+                                    lastModified = outFile.lastModified()
+                                )
+                            )
+                        } else {
+                            val outFile = File(clipDir, "${System.currentTimeMillis()}_${name.replace('/', '_')}")
+                            inputStream.use { ins ->
+                                outFile.outputStream().use { outs -> ins.copyTo(outs, 64 * 1024) }
+                            }
+                            files.add(
+                                SelectedFile(
+                                    id = "clip:${outFile.absolutePath}",
+                                    name = name,
+                                    size = outFile.length(),
+                                    filePath = outFile.absolutePath,
+                                    lastModified = outFile.lastModified()
+                                )
+                            )
+                        }
+                    } finally {
+                        try { staged.pfd?.close() } catch (_: Exception) {}
+                    }
+                } catch (_: Exception) {
+                    try { staged.pfd?.close() } catch (_: Exception) {}
+                }
+            }
+            return@withContext if (files.isNotEmpty()) {
+                ClipboardImportResult(files = files, strippedImages = stripped, sourcePaths = sourcePaths)
+            } else {
+                ClipboardImportResult(error = "Не удалось прочитать изображение из буфера")
+            }
+        }
+
+        // On Android, taking a screenshot saves to Screenshots/ without updating ClipboardManager.primaryClip.
+        // When user taps "Вставить" and a screenshot is strictly newer than the last clipboard text, paste the screenshot!
+        if (captured.fromSystemClipboard) {
+            val newerShot = findNewestScreenshotInDirs(screenshotDirs(), afterMs = captured.clipTimestampMs)
+            if (newerShot != null && newerShot.length() <= 64L * 1024 * 1024) {
+                try {
+                    val (outFile, cleanName) = writeCleanClipImage(clipDir, newerShot.readBytes(), newerShot.name, null)
+                    return@withContext ClipboardImportResult(
+                        files = listOf(
                             SelectedFile(
-                                id = "clip:${outFile.absolutePath}",
+                                id = "shot:${newerShot.absolutePath}:${newerShot.lastModified()}",
                                 name = cleanName,
                                 size = outFile.length(),
                                 filePath = outFile.absolutePath,
                                 lastModified = outFile.lastModified()
                             )
-                        )
-                    } else {
-                        val outFile = File(clipDir, "${System.currentTimeMillis()}_${name.replace('/', '_')}")
-                        ctx.contentResolver.openInputStream(uri)?.use { ins ->
-                            outFile.outputStream().use { outs -> ins.copyTo(outs, 64 * 1024) }
-                        } ?: continue
-                        files.add(
-                            SelectedFile(
-                                id = "clip:${outFile.absolutePath}",
-                                name = name,
-                                size = outFile.length(),
-                                filePath = outFile.absolutePath,
-                                lastModified = outFile.lastModified()
-                            )
-                        )
-                    }
+                        ),
+                        strippedImages = 1,
+                        sourcePaths = listOf(newerShot.absolutePath)
+                    )
                 } catch (_: Exception) {}
-                continue
+            } else if (newerShot == null) {
+                val msShot = findNewerScreenshotViaMediaStore(ctx, afterMs = captured.clipTimestampMs)
+                if (msShot != null) {
+                    try {
+                        val (uri, shotName) = msShot
+                        val raw = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        if (raw != null && raw.isNotEmpty()) {
+                            val mime = ctx.contentResolver.getType(uri)
+                            val (outFile, cleanName) = writeCleanClipImage(clipDir, raw, shotName, mime)
+                            return@withContext ClipboardImportResult(
+                                files = listOf(
+                                    SelectedFile(
+                                        id = "clip:${outFile.absolutePath}",
+                                        name = cleanName,
+                                        size = outFile.length(),
+                                        filePath = outFile.absolutePath,
+                                        lastModified = outFile.lastModified()
+                                    )
+                                ),
+                                strippedImages = 1,
+                                sourcePaths = listOf(cleanName)
+                            )
+                        }
+                    } catch (_: Exception) {}
+                }
             }
+        }
 
-            val text = item.coerceToText(ctx)?.toString()?.trim().orEmpty()
-            if (text.isEmpty()) continue
+        if (captured.isEmpty) return@withContext ClipboardImportResult()
+
+        var plainText: String? = null
+        for (text in captured.textItems) {
             val res = importLocalPathsText(ctx, text)
             if (res.files.isNotEmpty()) {
                 files.addAll(res.files)
@@ -833,6 +1081,20 @@ object FileExplorerRepo {
         }
         ClipboardImportResult(files = files, text = plainText, strippedImages = stripped, sourcePaths = sourcePaths)
     }
+
+    /**
+     * Imports photos/files/paths/text from Android clipboard into send queue,
+     * stripping all EXIF/XMP/C2PA/comment metadata from images automatically.
+     */
+    suspend fun readClipboardForSend(ctx: Context): ClipboardImportResult =
+        importCapturedClip(ctx, captureSystemClipboardSync(ctx))
+
+    /**
+     * Imports any ClipData (from keyboard rich-paste / Gboard clipboard / drag-and-drop / Ctrl+V),
+     * stripping EXIF/GPS/XMP/C2PA/comment metadata from images automatically.
+     */
+    suspend fun importClipData(ctx: Context, clip: ClipData): ClipboardImportResult =
+        importCapturedClip(ctx, captureClipDataSync(ctx, clip))
 
     /** If [raw] consists solely of 1+ existing local file/folder paths, imports them (stripping image metadata). */
     suspend fun importLocalPathsText(ctx: Context, raw: String): ClipboardImportResult = withContext(Dispatchers.IO) {
